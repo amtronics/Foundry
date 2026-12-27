@@ -2,6 +2,30 @@
 
 Foundry runs a small software factory in a Codex workspace. Codex plans, writes and reviews the software in your active conversation. A Python CLI and a private dashboard keep the briefs, source, checks, change requests and release ZIPs together. There is no extra model API, orchestration provider, account or background worker to set up.
 
+## Changing Foundry itself
+
+Foundry's source belongs in the public `amtronics/Foundry` repository. The running workspace keeps the queue, private worktrees, releases, prepared tools and project evidence in `.cloud/` and `projects/`. A Git clone contains none of that state. The existing Codex schedule is managed separately.
+
+Every source, test, tooling or documentation change needs a draft PR. Keep the live service on its current version while you work in a separate worktree. Use a new branch name for each review. For example, after fetching the latest base, run these commands from the root of your checkout.
+
+```sh
+git fetch origin main
+git worktree add -b codex/example ../foundry-example origin/main
+cd ../foundry-example
+# Edit, inspect the full diff and commit the intended files.
+python3 -B foundry_pr.py
+```
+
+The helper checks all new commits for private paths, runs the Python suite and JavaScript syntax check, verifies the GitHub owner, repository ID and visibility, and publishes just the tested commit to its topic branch. It opens a draft and prints its **Files changed** link. Run it again to finish an interrupted delivery or submit more work to the same open draft. An unexpected branch, a changed base, or a ready or closed review stops delivery. For an offline check against local `main`, add `--check-only`. Review the contents and messages of every new commit for secrets, private data and local identifiers before publishing. Files deleted later in a branch can still appear in public Git history.
+
+Use the HTTPS origin `https://github.com/amtronics/Foundry.git` and an authenticated GitHub CLI. The local hooks block direct commits to `main` and ordinary pushes outside the review command. To install them in a fresh clone with no existing hooks, inspect the scripts first, then run the following from its root.
+
+```sh
+install -m 755 .githooks/pre-commit .githooks/pre-push .git/hooks/
+```
+
+Git does not copy installed hooks to other clones. For enforcement across all clients, require a pull request before merging into `main` in GitHub, apply the rule to administrators, and disallow force pushes and branch deletion. A human decides when to merge. Merging does not deploy Foundry or change any schedule.
+
 ## Working with an existing GitHub repository
 
 Choose **Extend** for a feature or **Maintain** for a fix, test or refactoring task. **Create** still starts a template. The repository form prepares a command for Codex to inspect. Only an explicit registration in the cloud workspace can create worktrees. Use one project ID per independently reviewable branch. A brief can list several changes for one integrated review.

@@ -7,6 +7,10 @@ description: Coordinate persistent multi-agent Foundry runs in Codex, including 
 
 Use the directory containing `factory.py`. Substitute the actual project ID and concrete text in the commands below. Work in the current Codex session. Do not launch a nested Codex process.
 
+## Maintaining Foundry itself
+
+For changes to this factory, follow the **Changes to Foundry itself** section of AGENTS.md. Use a separate worktree and `python3 -B foundry_pr.py` for a draft PR on the public `amtronics/Foundry` repository. Leave the running workspace, saved projects and scheduled automation intact. Skip project intake and dispatch for this work.
+
 ## Intake
 
 Run `python3 -B factory.py list`. For a project already in the queue, run `python3 -B factory.py show ID` and read the brief, feedback, existing source, last check and stage. Preserve the user's changes. If a project is already in review or packaged and no changes were requested, report its status and the GitHub Files changed link or local download. Finish pending repository PR delivery as described below. Do not reset it.
