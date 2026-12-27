@@ -1,0 +1,25 @@
+#!/bin/sh
+# Install a copy in the common Git directory so switching branches cannot remove it.
+set -eu
+reject() {
+    echo 'Foundry pushes require python3 -B foundry_pr.py on a codex/ branch.' >&2
+    exit 1
+}
+[ "$1" = origin ] && [ "$2" = https://github.com/amtronics/Foundry.git ] || reject
+read -r source head target previous || reject
+if read -r more; then reject; fi
+zero=0000000000000000000000000000000000000000
+[ "$head" != "$zero" ] || reject
+case "$target" in
+    refs/heads/codex/*)
+        [ "$head" = "$(git config --get foundry.reviewHead)" ] || reject
+        [ "$previous" = "$(git config --get foundry.reviewParent)" ] || reject
+        [ "$target" = "$(git symbolic-ref -q HEAD)" ] || reject
+        [ "$head" = "$(git rev-parse HEAD)" ] || reject
+        ;;
+    *) reject ;;
+esac
+approved=$(gh api --hostname github.com repos/amtronics/Foundry --jq \
+    '.id == 1513953646 and .owner.id == 72359346 and .full_name == "amtronics/Foundry"
+     and .visibility == "public" and .private == false and .default_branch == "main"')
+[ "$approved" = true ] || reject
