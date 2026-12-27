@@ -17,15 +17,6 @@ case "$target" in
         [ "$target" = "$(git symbolic-ref -q HEAD)" ] || reject
         [ "$head" = "$(git rev-parse HEAD)" ] || reject
         ;;
-    refs/heads/main)
-        # Only the pinned original snapshot can initialize a completely empty repo.
-        [ "$previous" = "$zero" ] || reject
-        [ "$head" = "$(git config --local --get foundry.initialCommit)" ] || reject
-        [ "$head" = "$(git config --get foundry.initialPush)" ] || reject
-        [ "$(git rev-list --count "$head")" = 1 ] || reject
-        refs=$(git ls-remote --refs origin)
-        [ -z "$refs" ] || reject
-        ;;
     *) reject ;;
 esac
 approved=$(gh api --hostname github.com repos/amtronics/Foundry --jq \

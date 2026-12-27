@@ -73,6 +73,7 @@ class HistoryTests(unittest.TestCase):
         bare = Path(self.enterContext(TemporaryDirectory()))
         self.git("init", "-q", "--bare", "--template=", str(bare))
         self.git("remote", "add", "origin", str(bare))
+        self.git("push", "-q", "origin", self.base + ":refs/heads/main")
         branch = "codex/topic"
         ref = "refs/heads/" + branch
         hook = Path(".git/hooks/pre-push")
@@ -90,19 +91,12 @@ class HistoryTests(unittest.TestCase):
         for dest in ("refs/heads/main", ref):
             denied = subprocess.run(["git", "push", "origin", "HEAD:" + dest], capture_output=True)
             self.assertNotEqual(denied.returncode, 0)
-        self.assertEqual(self.git("ls-remote", "origin"), "")
-
-        # Only an explicitly pinned root can seed an empty approved repository.
-        self.git("config", "foundry.initialCommit", self.base)
-        seed = ["git", "-c", "foundry.initialPush=" + self.base, "push", "origin",
-                self.base + ":refs/heads/main"]
-        with patch.dict(os.environ, APPROVED_TARGET="false"):
-            self.assertNotEqual(subprocess.run(seed, capture_output=True).returncode, 0)
-        self.assertEqual(self.git("ls-remote", "origin"), "")
-        subprocess.run(seed, check=True, capture_output=True)
+        self.assertEqual(self.git("ls-remote", "origin", ref), "")
         self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").split()[0], self.base)
-        replacing = seed[:-1] + [self.head + ":refs/heads/main"]
-        self.assertNotEqual(subprocess.run(replacing, capture_output=True).returncode, 0)
+        for target in ("refs/heads/main", "refs/tags/test"):
+            args = ["git", "-c", "foundry.reviewHead=" + self.head,
+                    "-c", "foundry.reviewParent=" + self.base, "push", "origin", "HEAD:" + target]
+            self.assertNotEqual(subprocess.run(args, capture_output=True).returncode, 0)
 
         records = []
         repo = dict(full_name=pr.REPO, id=pr.REPO_ID, owner={"id": pr.OWNER_ID},

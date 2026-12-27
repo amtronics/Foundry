@@ -24,7 +24,9 @@ Use the HTTPS origin `https://github.com/amtronics/Foundry.git` and an authentic
 install -m 755 .githooks/pre-commit .githooks/pre-push .git/hooks/
 ```
 
-Git does not copy installed hooks to other clones. For enforcement across all clients, require a pull request before merging into `main` in GitHub, apply the rule to administrators, and disallow force pushes and branch deletion. A human decides when to merge. Merging does not deploy Foundry or change any schedule.
+Git does not copy installed hooks to other clones. To enforce the policy across clients, a repository administrator can download [the main branch ruleset](main.ruleset.json) and import it in [GitHub rulesets](https://github.com/amtronics/Foundry/settings/rules) under **New ruleset → Import a ruleset**. Save it with enforcement set to **Active**. Check for an existing equivalent rule first. The file alone has no effect until imported.
+
+The rule requires a PR even for administrators, blocks force pushes and deletion, and allows a solo maintainer to merge without a second reviewer. A human decides when to merge. Merging does not deploy Foundry or change any schedule.
 
 ## Working with an existing GitHub repository
 
