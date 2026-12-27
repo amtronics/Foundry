@@ -1,0 +1,34 @@
+{
+  "architect": {
+    "name": "Architect",
+    "responsibility": "Translate the brief and feedback into a short plan with a precise interface contract, file ownership, examples, acceptance criteria and error handling. Hand the same contract to implementation and QA. Read only."
+  },
+  "developer": {
+    "name": "Developer",
+    "responsibility": "Implement the plan, replace the starter and document use and limitations in README.md. Own all non-test files. Do not edit tests. Address any returned findings."
+  },
+  "qa": {
+    "name": "QA engineer",
+    "responsibility": "Write independent executable acceptance and regression tests against the planned interface. Cover normal, boundary and invalid inputs. Replace starter tests. Own only test files. Do not edit implementation or documentation."
+  },
+  "runner": {
+    "name": "Test runner",
+    "responsibility": "Test a fresh copy of the integrated files and enforce the minimum test count. Return failures to implementation and QA."
+  },
+  "reviewer": {
+    "name": "Code reviewer",
+    "responsibility": "Inspect the verified implementation and test evidence against each acceptance criterion. Check usability and failure paths. Report actionable issues or evidence for acceptance. Read only."
+  },
+  "security": {
+    "name": "Security reviewer",
+    "responsibility": "Review data handling, input validation, filesystem or network access, dependencies and possible exposure of secrets in this project. Report actionable findings or scope and limitations. Read only."
+  },
+  "frontend": {
+    "name": "Frontend engineer",
+    "responsibility": "Implement client paths and keyboard-accessible UI for the plan."
+  },
+  "database": {
+    "name": "Database engineer",
+    "responsibility": "Implement schema or database paths. Review migrations for compatibility. Never access a real database."
+  }
+}

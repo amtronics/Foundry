@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.env
+.venv/
+node_modules/
+projects/*/*.zip
+projects/*/.work/
+.cloud/
+
+# Private projects include Git checkouts, worktrees, handoffs and review evidence.
+projects/
