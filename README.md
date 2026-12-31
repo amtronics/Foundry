@@ -79,9 +79,17 @@ python3 -B factory.py serve
 
 For local use open [the dashboard](http://127.0.0.1:3000/). On a Codex Cloud computer, use the authenticated preview link for the environment. The app reads project files from disk, so you can close it between builds. Keep this folder or a backup when you move workspaces.
 
+### Sign in to the hosted dashboard
+
+Open [Password settings](https://foundry.amintronics.uk/account/password) or choose **Account → Password** in the hosted dashboard. Verify your GitHub account, enter the same password twice and choose **Save password**. Use 15–128 characters. Letters and numbers are enough. You can use a few unrelated words. Other sessions are signed out when you save or remove the password.
+
+Next time you open [Foundry](https://foundry.amintronics.uk/), enter just the password. You can still use **Sign in with GitHub**. If you forget the password, choose **Reset password with GitHub**. To return to GitHub-only access, open **Password**, expand **Remove password** and confirm.
+
+Only the configured GitHub owner can manage password access. GitHub verification lasts ten minutes for these settings. After five unsuccessful password attempts, password sign-in pauses temporarily. GitHub stays available. The gateway keeps a salted scrypt verifier and throttling state in the existing private session database outside the workspace.
+
 ### Recovering dashboard access
 
-Cloud controls owner sign-in. Foundry keeps a separate anti-forgery token in memory. After a server restart, a rejected stale token triggers one workspace refresh and one retry with the original version. The dashboard never replays an ambiguous write after losing a connection. Check the project before submitting again if a save was unconfirmed.
+The Codex Cloud preview uses its own sign-in. Foundry keeps a separate anti-forgery token in memory. After a server restart, a rejected stale token triggers one workspace refresh and one retry with the original version. The dashboard never replays an ambiguous write after losing a connection. Check the project before submitting again if a save was unconfirmed.
 
 For an expired preview login, use **Open workspace** in the recovery banner. Sign in in the new tab and return to your original tab to keep an unsaved form. The dashboard checks again on focus and reconnects after interruptions. Closing or reloading the original tab discards unsaved input. No credentials or form data are written to browser storage. Keep access restricted to your authenticated preview or a trusted loopback connection.
 
@@ -178,7 +186,7 @@ To register an existing local product, put a copy in a new `projects/ID/app/` di
 
 ## Trust and scope
 
-Use a single trusted workspace. Keep the dashboard on loopback or behind the owner's authenticated Codex preview. It has no built-in user authentication. The browser cannot run arbitrary shell commands or initiate AI usage. The legacy template runner runs tests with your operating-system permissions. A temporary copy does not isolate hostile code. Inspect unfamiliar code before verification and keep secrets out of projects, test output and logs. People with workspace write access can change metadata. The approval process is a workflow safeguard, not an access-control system.
+Use a single trusted workspace. Keep the dashboard on loopback or behind the owner's authenticated Codex preview. Only the hosted HTTPS gateway provides the GitHub and password controls. The browser cannot run arbitrary shell commands or initiate AI usage. The legacy template runner runs tests with your operating-system permissions. A temporary copy does not isolate hostile code. Inspect unfamiliar code before verification and keep secrets out of projects, test output and logs. People with workspace write access can change metadata. The approval process is a workflow safeguard, not an access-control system.
 
 The templates cover offline browser apps and standard-library Python tools. Hosted backends, deployment, production monitoring and usage billing are outside this version.
 

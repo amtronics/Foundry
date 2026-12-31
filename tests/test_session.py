@@ -91,6 +91,7 @@ class SessionTests(unittest.TestCase):
         page.set_default_timeout(4000)
         page.goto(self.url)
         page.locator("[data-new]").first.click()
+        page.locator('[name=source][value=template]').locator("..").click()
         page.locator('[name="name"]').fill("Demo")
         page.locator('[name="brief"]').fill("Keep this unsaved draft.")
         return page
@@ -99,6 +100,7 @@ class SessionTests(unittest.TestCase):
         page = self.form()
         server.TOKEN = secrets.token_urlsafe(32)
         page.locator("#create-next").click()
+        page.locator("[data-details]").click()
         page.locator("dialog.detail").wait_for()
         self.assertEqual(self.http.writes, ["/api/new", "/api/new"])
         self.assertEqual(factory.load("demo")["brief"], "Keep this unsaved draft.")
@@ -107,6 +109,7 @@ class SessionTests(unittest.TestCase):
     def test_rotation_never_changes_the_requested_version(self):
         page = self.form()
         page.locator("#create-next").click()
+        page.locator("[data-details]").click()
         page.locator("[data-revise]").click()
         note = page.locator("#revise textarea")
         note.fill("My new request")

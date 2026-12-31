@@ -1,0 +1,35 @@
+[Unit]
+Description=Foundry private subscription queue
+Wants=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/var/lib/foundry-worker
+Environment=HOME=/home/ubuntu
+Environment=PATH=/usr/bin:/bin
+UnsetEnvironment=OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN OPENAI_BASE_URL OPENAI_ORG_ID GH_TOKEN GITHUB_TOKEN
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/foundry-worker/service.py
+Restart=always
+RestartSec=20
+TimeoutStopSec=65
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/foundry-worker
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LimitCORE=0
+MemoryMax=1400M
+CPUQuota=150%
+
+[Install]
+WantedBy=multi-user.target

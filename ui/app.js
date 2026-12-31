@@ -3,7 +3,9 @@ const $ = q => document.querySelector(q);
 const main = $("#main"), dialog = $("#dialog");
 let projects = [], token = "", filter = "all", selected, page, toastTimer;
 let cloud = {}, roles = {}, defaults = {}, flowProject, viewedRun, chosenTask, runSnapshot;
-const stages = {queued:"Queued", building:"Building", failed:"Tests failed", verified:"Verified",
+let boards = [], worker = {}, imports = [];
+let projectQuery = "", renderedHash, navigationMarkup;
+const stages = {idle:"Ready", queued:"Queued", building:"Building", failed:"Tests failed", verified:"Verified",
                 review:"In review", changed:"Changed", completed:"Completed", released:"Packaged"};
 const types = {web:"Web app", python:"Python CLI", repository:"Repository"};
 const modes = {create:"Create", extend:"Extend", maintain:"Maintain"};
@@ -16,6 +18,7 @@ const paths = {
   projects:'M2 6a2 2 0 0 1 2-2h6l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2ZM3 10h18',
   orchestration:'M3 9h6v6H3zM15 3h6v6h-6zM15 15h6v6h-6zM9 12h3M15 6h-3v12h3',
   pause:'M8 4v16M16 4v16', shield:'M12 2l9 4v6q0 6-9 10-9-4-9-10V6zM8 12l3 3 5-6',
+  logout:'M10 4H4v16h6M9 12h12m-5-5 5 5-5 5',
   settings:'M3 6h8m4 0h6M3 18h3m4 0h11M3 12h12m4 0h2M11 4h4v4h-4zM15 10h4v4h-4zM6 16h4v4H6z',
   activity:'M2 12h5l3-9 4 18 3-9h5',
   releases:'M3 7 12 2l9 5v10l-9 5-9-5zM3 7l9 5 9-5M12 12v10M7.5 4.5l9 5',
@@ -41,14 +44,15 @@ function icon(name, size=18) {
 }
 const escapeHTML = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);
 const h = escapeHTML;
-const nav = {overview:"Overview", projects:"Projects", orchestration:"Orchestration", activity:"Activity", releases:"Releases", templates:"Templates", guide:"Factory guide"};
+const nav = {overview:"Overview", projects:"Projects", activity:"Activity", orchestration:"Orchestration", releases:"Releases", templates:"Templates", guide:"Factory guide"};
+const pageTitles = {...nav, project:"Project"};
 const newButton = `<button class="primary" data-new="">${icon("plus")}New project</button>`;
 function ago(iso) {
   const seconds = Math.max(0, (Date.now() - Date.parse(iso))/1000);
   return seconds < 60 ? "Just now" : seconds < 3600 ? Math.floor(seconds/60)+"m ago" :
          seconds < 86400 ? Math.floor(seconds/3600)+"h ago" : new Date(iso).toLocaleDateString(undefined, {month:"short",day:"numeric"});
 }
-const time = iso => `<time datetime="${iso}" title="${h(new Date(iso).toLocaleString())}">${ago(iso)}</time>`;
+const time = iso => `<time datetime="${h(iso)}" title="${h(new Date(iso).toLocaleString())}">${ago(iso)}</time>`;
 function notice(message) {
   const toast = $("#toast");
   toast.textContent = message;
@@ -153,26 +157,31 @@ async function loadWorkspace(force) {
     roles = data.roles || {};
     defaults = data.defaults || {};
     cloud = data.cloud || {};
-    // A lease can expire between requests even when the saved version is unchanged.
-    const runs = JSON.stringify([cloud, data.projects.map(p=>[p.run?.state,p.run?.tasks.map(taskState),p.pull_request,p.pr_status])]);
+    worker = data.worker || {};
+    imports = data.imports || [];
+    boards = projectBoards(data);
+    // Worker leases can change between snapshots of the same project.
+    const runs = JSON.stringify([cloud,worker,imports,boards.map(p=>[p.tasks,p.run?.state,p.run?.tasks.map(taskState),p.pull_request,p.pr_status,p.repository?.check_profile])]);
     const changed = !token || runs!==runSnapshot || data.projects.map(p=>p.version).join() !== projects.map(p=>p.version).join();
     runSnapshot = runs;
     projects = data.projects;
     token = data.token;
-    $("#folder").textContent = data.root;
+    $("#folder").textContent = `${boards.length} project${boards.length===1?"":"s"}`;
+    $("#folder").title = data.root || "";
     if (force || changed) {
+      const openingBoard=!$("#task-detail");
       render();
+      if(openingBoard && page==="project" && !dialog.open) focusBoard();
       const latest = projects.find(p=>p.id===selected?.id);
       if (dialog.open && dialog.matches(".detail") && latest && (latest.version!==selected.version ||
           JSON.stringify(latest.pull_request)!==JSON.stringify(selected.pull_request) ||
           JSON.stringify(latest.pr_status)!==JSON.stringify(selected.pr_status))) {
-        const y = dialog.scrollTop;
-        const expanded = [...dialog.querySelectorAll("details")].map(item=>item.open);
+        const restore=rememberView(dialog);
         details(latest);
-        dialog.querySelectorAll("details").forEach((item,i)=>item.open=!!expanded[i]);
-        dialog.scrollTop = y;
+        restore();
       }
     }
+    if (dialog.open && $("#import-project")?.dataset.job) updateImport($("#import-project"));
     document.querySelectorAll("time[datetime]").forEach(el=>el.textContent=ago(el.dateTime));
     return true;
   } catch (err) {
@@ -190,6 +199,7 @@ function projectIcon(p) {
   return `<span class="tile ${color}">${icon(glyph,20)}</span>`;
 }
 function stage(p) {
+  if (sourceOnly(p)) return '<span class="stage queued">Source only</span>';
   if (p.template==="repository" && p.stage==="review") {
     const pr = p.pull_request;
     if (pr?.state==="closed") return '<span class="stage changed">PR closed</span>';
@@ -203,21 +213,222 @@ function tests(p) {
   if (!p.check) return "—";
   return p.check.passed ? `<span class="passed">${icon("check",15)}${p.check.count} passed</span>` : "Failed";
 }
+const taskModes = {maintain:"Maintain", extend:"Extend", verify:"Verify only"};
+const activeTask = t=>["queued","running","paused"].includes(t.status);
+const workOrder = {running:0, paused:1, queued:2};
+const queuedTasks = p=>(p.tasks||[]).filter(activeTask).sort((a,b)=>
+  workOrder[a.status]-workOrder[b.status] || Date.parse(a.created)-Date.parse(b.created));
+const taskTitle = t=>h(t.title||"Untitled task");
+const taskMode = t=>Object.hasOwn(taskModes,t.mode)?taskModes[t.mode]:t.mode==="create"?"Create":"Task";
+const taskTime = value=>Number.isFinite(Date.parse(value))?time(new Date(value).toISOString()):"";
+const boardHref = (p,t)=>"#project/"+p.id+(t?"/"+encodeURIComponent(t.id):"");
+const boardFromHash = ()=>boards.find(p=>p.id===(location.hash.startsWith("#voiceos")?"@voiceos":location.hash.split("/")[1]));
+const githubLink = /^https:\/\/github\.com\/[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\/(?!(?:\.{1,2}|\.git|project\.json)(?:\.git)?\/?$)[a-z0-9_.][a-z0-9_.-]{0,99}(?:\.git)?\/?$/i;
+const gitUrl = p=>{
+  const url="https://github.com/"+(p.repository?.slug||"");
+  return githubLink.test(url) ? url : "";
+};
+const sourceOnly = p=>p?.repository?.profile==="unconfigured";
+function projectBoards(data) {
+  const all = data.projects.map(p=>({...p,tasks:p.tasks||[]}));
+  const v=data.voiceos;
+  if (v?.slug==="amtronics/VoiceOS") {
+    const tasks=v.tasks||[];
+    all.push({id:"@voiceos",name:"VoiceOS",template:"repository",connected:true,events:[],tasks,
+      updated:tasks[0]?.updated || v.profile?.baseline?.finished || "",
+      repository:{slug:v.slug,base:v.base,commit:v.revision,check_profile:v.profile,mode:"maintain"}});
+  }
+  return all.sort((a,b)=>(Date.parse(b.updated)||0)-(Date.parse(a.updated)||0));
+}
+function taskStatus(status) {
+  const state=String(status||"pending").toLowerCase();
+  const [color,label]=({__proto__:null,queued:["queued","Queued"],running:["building","Running"],
+    passed:["verified","Passed"],review:["review","In review"],failed:["failed","Failed"],
+    cancelled:["","Cancelled"],blocked:["failed","Blocked"],skipped:["queued","Skipped"],
+    completed:["completed","Completed"],done:["verified","Done"],pending:["","Pending"],
+    paused:["queued","Paused"],superseded:["","Superseded"],closed:["","Closed"],idle:["","Ready"]})[state]||["",state];
+  return `<span class="stage ${color}">${h(label)}</span>`;
+}
+function latestTask(tasks=[]) {
+  let latest, stamp=-Infinity;
+  for (const task of tasks) {
+    if (["cancelled","superseded"].includes(task.status)) continue;
+    const at=Date.parse(task.updated) || Date.parse(task.created) || 0;
+    if (at>stamp) { latest=task; stamp=at; }
+  }
+  return latest;
+}
+// A board has exactly one current state. Historical passes and reviews are
+// still accessible in the task list, but never inflate today's filters.
+function projectState(p) {
+  if (sourceOnly(p)) return "source";
+  if (p.error || p.stage==="changed") return "attention";
+  const tasks=p.tasks||[];
+  for (const status of ["running","paused","queued"]) {
+    if (tasks.some(t=>t.status===status)) return status;
+  }
+  const latest=latestTask(tasks)?.status;
+  const pr=p.pull_request?.state;
+  if (["closed","diverged"].includes(pr) || ["failed","blocked","closed"].includes(latest) ||
+      (!latest && (p.stage==="failed" || p.run?.state==="blocked"))) return "attention";
+  if (p.stage==="review" && pr!=="empty" || latest==="review") return "review";
+  if (p.stage==="released" || latest==="released") return "released";
+  if (p.stage==="completed" || latest==="completed") return "completed";
+  if (latest==="passed" || p.stage==="verified") return "passed";
+  if (!latest && ["queued","building"].includes(p.stage) && !p.run) return p.stage==="queued"?"queued":"running";
+  return "idle";
+}
+function matches(p,key) {
+  if (key==="all") return true;
+  if (key==="repository") return p.template==="repository";
+  const state=projectState(p);
+  if (key==="decisions") return ["attention","review"].includes(state);
+  return key==="work" ? ["running","paused","queued"].includes(state) : key===state;
+}
+function filterProjects(list,key,query="") {
+  const term=query.trim().toLowerCase();
+  return list.filter(p=>matches(p,key) && (!term ||
+    [p.name,p.id,p.repository?.slug].some(value=>value?.toLowerCase().includes(term))));
+}
+function boardStatus(p) {
+  const state=projectState(p);
+  if (state==="source" || state==="released" && p.stage==="released" || state==="review" && p.stage==="review") return stage(p);
+  if (state==="released") return '<span class="stage released">Packaged</span>';
+  if (state==="attention") {
+    if (p.error || p.stage==="changed") return '<span class="stage changed">Check source</span>';
+    if (["closed","diverged"].includes(p.pull_request?.state))
+      return `<span class="stage changed">${p.pull_request.state==="closed"?"PR closed":"PR changed"}</span>`;
+    const status=latestTask(p.tasks)?.status;
+    return taskStatus(status==="blocked" || status==="closed"?status:"failed");
+  }
+  return taskStatus(state);
+}
 function table(rows) {
   if (!rows.length) return '<div class="empty">No matching projects.</div>';
-  return `<div class="gridrow column"><span>Project</span><span>Project type</span><span>Status</span><span>Tests</span><span>Updated</span><span></span></div>` +
-    rows.map(p=>`<button class="gridrow row" data-open="${p.id}">
-      <span class="title">${projectIcon(p)}<strong>${h(p.name)}</strong></span>
-      <span class="type">${icon(p.template,16)}${p.template==="repository"?modeLabel(p):types[p.template]}</span>
-      <span>${stage(p)}</span><span>${tests(p)}</span>${time(p.updated)}${icon("next",16)}
-    </button>`).join("");
+  return `<div class="gridrow column"><span>Project</span><span>Project type</span><span>Status</span><span>Task queue</span><span>Updated</span><span></span></div>`+
+    rows.map(p=>{
+      const pending=queuedTasks(p);
+      const count=pending.filter(t=>t.status==="queued").length;
+      const summary=count?`${count} waiting`:pending.length?pending[0].status==="paused"?"Paused":"In progress":"Empty";
+      const evidence=latestTask(p.tasks);
+      const passed=(!evidence||["review","passed","completed"].includes(evidence.status)) &&
+        (evidence?.count || p.repository?.check_profile?.baseline?.passed);
+      const results=passed && !pending.length && !p.error && p.stage!=="changed" ?
+        `<small>${h(passed)} test${passed===1?"":"s"} passed</small>` :
+        (p.repository?.slug ? `<small>${h(p.repository.slug)}</small>` : "");
+      return `<button class="gridrow row" data-open="${h(p.id)}">
+        <span class="title">${projectIcon(p)}<span class="project-name"><strong>${h(p.name)}</strong>${results}</span></span>
+        <span class="type">${icon(p.template,16)}${types[p.template]}</span>
+        <span>${boardStatus(p)}</span><span>${summary}</span><span>${taskTime(p.updated)||"—"}</span>${icon("next",16)}
+      </button>`;
+    }).join("");
 }
 function activity(limit) {
-  let events = projects.flatMap(p=>p.events.map(e=>({...e,p}))).sort((a,b)=>b.time.localeCompare(a.time));
-  if (limit) events = events.slice(0,limit);
-  return events.map(e=>`<button class="event" data-open="${e.p.id}">
-    <span class="mini ${e.text.includes("passed")?"mint":"blue"}">${icon(e.text.includes("passed")?"check":"activity",16)}</span>
-    <span><strong>${h(e.p.name)}</strong> <span>${h(e.text)}</span></span>${time(e.time)}</button>`).join("") || '<div class="empty">No activity yet.</div>';
+  let events=boards.flatMap(p=>[
+    ...(p.events||[]).filter(e=>!/^Task (queued|cancelled|passed|failed|blocked) · /.test(e.text)).map(e=>({...e,p})),
+    ...p.tasks.map(t=>({time:t.updated||t.created,text:t.title+" · "+(t.phase||t.status),p,t}))
+  ]);
+  events.sort((a,b)=>Date.parse(b.time)-Date.parse(a.time));
+  if(limit) events=events.slice(0,limit);
+  return events.map(e=>`<a class="event" href="${h(boardHref(e.p,e.t))}">
+    <span class="mini ${e.t?.status==="passed"?"mint":"blue"}">${icon(e.t?.status==="passed"?"check":"activity",16)}</span>
+    <span><strong>${h(e.p.name)}</strong> <span>${h(e.text)}</span></span>${taskTime(e.time)}</a>`).join("")||'<div class="empty">No activity yet.</div>';
+}
+function revisionLink(p,rev) {
+  const url=gitUrl(p);
+  return url&&/^[a-f0-9]{40}$/i.test(rev)?
+    `<a href="${url}/commit/${rev}" target="_blank" rel="noopener noreferrer"><code title="${rev}">${rev.slice(0,9)}</code></a>`:"";
+}
+function disclosure(id,label,content) {
+  return `<details data-disclosure="${h(id)}"><summary>${h(label)}</summary>${content}</details>`;
+}
+function taskEvidence(label,items) {
+  if (!Array.isArray(items)||!items.length) return "";
+  const rows=items.map(r=>`<div><div><strong>${h(r.name)}</strong>${r.summary?`<p>${h(r.summary)}</p>`:""}</div>${taskStatus(r.status)}</div>`).join("");
+  const failed=items.filter(r=>["failed","blocked"].includes(r.status)).length;
+  if(items.length>3 || items.some(r=>r.summary?.length>160)) {
+    const count=failed?`${failed} of ${items.length} need attention`:items.length;
+    return disclosure(label,`${label} · ${count}`,`<section class="task-evidence">${rows}</section>`);
+  }
+  return `<section class="task-evidence"><h3>${label} <span>${items.length}</span></h3>${rows}</section>`;
+}
+const successfulTask=t=>["passed","review","completed","released"].includes(t.status);
+const hasPassingTests=t=>Number.isSafeInteger(t.count) && t.count>0 && successfulTask(t);
+function taskProgress(t) {
+  const agents=Array.isArray(t.agents) ? t.agents : [];
+  const checks=Array.isArray(t.checks) ? t.checks : [];
+  // A test count is a result, not a denominator for the worker's progress.
+  const passed=r=>["done","completed","passed"].includes(r.status);
+  const skipped=(rows,unit)=>{
+    const n=rows.filter(r=>r.status==="skipped").length;
+    return n?`${n} ${unit}${n===1?"":"s"} skipped`:"";
+  };
+  const results=[hasPassingTests(t)?`${t.count.toLocaleString()} test${t.count===1?"":"s"} passed`:"",
+    skipped(agents,"step"),skipped(checks,"check")].filter(Boolean);
+  const items=(agents.length ? agents : checks).filter(r=>r.status!=="skipped");
+  if(!items.length) return results.length?`<p class="task-phase">${results.join(" · ")}</p>`:"";
+  const done=items.filter(passed).length;
+  const complete=successfulTask(t)&&agents.every(passed)&&checks.every(passed);
+  const unit=agents.length ? "step" : "check";
+  const label=`${done} of ${items.length} ${unit}${items.length===1?"":"s"} ${agents.length?"complete":"passed"}`;
+  return `<div class="task-progress">
+    <label for="task-progress-bar">${[label,...results].join(" · ")}</label>
+    <progress id="task-progress-bar"${complete?" data-complete":""} value="${done}" max="${items.length}">${label}</progress></div>`;
+}
+function taskSummary(t) {
+  const failed=["failed","blocked"].includes(t.status);
+  const issue=r=>["failed","blocked"].includes(r.status) && r.summary;
+  const summary=t.summary || (failed && (t.checks?.find(issue)?.summary || t.agents?.find(issue)?.summary));
+  const countOnly=/^(?:all\s+)?([\d,]+)\s+tests?\s+passed\.?$/i.exec(String(summary||"").trim());
+  if(countOnly && hasPassingTests(t) && Number(countOnly[1].replaceAll(",",""))===t.count) return "";
+  const heading=({__proto__:null,failed:"Task failed",blocked:"Task blocked",review:"Ready for review"})[t.status];
+  if(!summary&&!heading) return "";
+  const text=summary || (failed?"Check the task brief and results before retrying.":"Review the proposed changes before continuing.");
+  const message=text.length>320?
+    `<p>${h(text.slice(0,280).trimEnd())}…</p>${disclosure("task-summary","Full summary",`<p>${h(text)}</p>`)}`:
+    `<p>${h(text)}</p>`;
+  return `<div class="task-summary" data-state="${h(t.status)}">${heading?`<strong>${heading}</strong>`:""}${message}</div>`;
+}
+function taskDetail(p,t,empty="") {
+  const back=`<a class="task-back" href="${h(boardHref(p))}">${icon("next",15)}Back to tasks</a>`;
+  const blank=`<section id="task-detail" tabindex="-1" class="panel empty roomy task-detail task-empty">`;
+  if (sourceOnly(p)) return `${blank}${icon("repository",30)}<h2>Source only</h2>
+    <p>Tasks will be available when the worker supports this repository’s checks.</p>
+    <button class="button" data-details="${h(p.id)}">Browse source</button></section>`;
+  if (empty==="missing") return `${blank}${icon("layers",30)}<h2>Task unavailable</h2>
+    <p>This task is no longer on the project board.</p><a class="button" href="${h(boardHref(p))}">Back to tasks</a></section>`;
+  if (!t&&p.tasks?.length) return `${blank}${icon("search",30)}<h2>No matching tasks</h2>
+    <p>Change your filters or search for a different title or brief.</p></section>`;
+  if (!t) return `${blank}${icon("layers",30)}<h2>Ready for a task</h2>
+    <p>Describe a change or run the project’s automated checks.</p><button class="button" data-task-new="verify">Verify project</button></section>`;
+  const url=gitUrl(p);
+  const prefix=url+"/pull/";
+  const number=url&&t.pr_url?.startsWith(prefix)?t.pr_url.slice(prefix.length).replace(/\/files\/?$/,""):"";
+  const current=t.run&&t.run===p.run?.id;
+  const draft=current&&p.pull_request ? repositoryReview(p).action||"" :
+    /^[1-9]\d{0,11}$/.test(number)?`<a href="${prefix}${number}/files" class="primary" target="_blank" rel="noopener noreferrer">${icon("diff",16)}${t.status==="review"?"Review":"View"} PR #${number}</a>`:"";
+  const action = t.status==="queued" ? `<button class="button" data-task-cancel="${h(t.id)}">Cancel task</button>` :
+    ["failed","blocked","cancelled"].includes(t.status) ? `<button class="button" data-task-retry="${h(t.id)}">Retry as new task</button>` : "";
+  const run=t.run?`<a class="button" href="#orchestration/${h(p.id)}${current?"":"/"+encodeURIComponent(t.run)}">${icon("orchestration",16)}Run details</a>`:"";
+  const control=current && t.status==="paused"?runButton(p,"resume","Resume"):current && t.status==="running"?runButton(p,"pause","Pause"):"";
+  const inspect=current&&t.status==="review"&&!draft?`<button class="primary" data-details="${h(p.id)}">Review changes ${icon("arrow",16)}</button>`:
+    !current&&t.mode!=="verify"&&p.repository&&t.verified_snapshot&&t.branch?`<button class="button" data-saved-diff="${h(t.id)}">${icon("diff",16)}View saved diff</button>`:"";
+  const brief=t.brief?`<p>${h(t.brief)}</p>`:"";
+  const revision=revisionLink(p,t.revision);
+  return `<article class="panel task-detail" id="task-detail" tabindex="-1" aria-labelledby="task-name" data-task-id="${h(t.id)}">
+    ${back}
+    <div class="task-meta">${taskStatus(t.status)}<span>${taskMode(t)}</span>${taskTime(t.updated||t.created)}</div>
+    <h2 id="task-name">${taskTitle(t)}</h2>
+    ${t.phase&&t.phase.toLowerCase()!==t.status?`<p class="task-phase">${h(t.phase)}</p>`:""}
+    ${taskProgress(t)}
+    ${taskSummary(t)}
+    ${draft||inspect||control||action||run?`<div class="actions">${draft}${inspect}${control}${action}${run}</div>`:""}
+    ${t.branch||revision?`<div class="task-meta">${icon("repository",16)}<code>${h(t.branch||p.repository?.base||"")}</code>${revision}</div>`:""}
+    ${brief&&(t.brief.length>260||t.brief.split("\n").length>4?disclosure("brief","Task brief",brief):"<h3>Task brief</h3>"+brief)}
+    ${taskEvidence("Codex agents",t.agents)}
+    ${t.profile && t.profile.revision!==p.repository?.check_profile?.revision?profileDetails(t.profile,"Task checks"):""}
+    ${taskEvidence("Automated checks",t.checks)}
+  </article>`;
 }
 function heading(title, action="") {
   return `<div class="heading"><h1>${title}</h1>${action}</div>`;
@@ -225,29 +436,271 @@ function heading(title, action="") {
 function panel(title, link, content) {
   return `<section class="panel"><div class="paneltitle"><h2>${title}</h2><a href="#${link}">View all ${icon("arrow",16)}</a></div>${content}</section>`;
 }
-function overview() {
-  const metrics = [["Total projects","layers","blue","all"], ["Build queue","clock","orange","work"],
-                   ["In review","review","purple","review"], ["Completed","check","mint","completed"],
-                   ["Packaged","releases","blue","released"]];
-  return `<section class="hero">
-    <div><h1>Software factory</h1><p>Create, extend and maintain software with Codex.</p>
-    <div class="actions">${newButton}<a class="button" href="#orchestration">${icon("orchestration")}Orchestration</a></div></div>
-    <img alt="" src="/factory.svg">
-  </section>
-  <section class="metrics">${metrics.map(([label,glyph,color,key])=>
-    `<button data-filter="${key}"><span class="tile ${color}">${icon(glyph,22)}</span><span><span>${label}</span><b>${projects.filter(p=>matches(p,key)).length}</b></span></button>`).join("")}</section>
-  ${panel("Recent projects","projects",table(projects.slice(0,5)))}
-  ${panel("Recent activity","activity",activity(4))}`;
+
+function profileDetails(plan, title="Repository checks", verified=false) {
+  if (!plan) return "";
+  if (plan.blockers?.length) return `<div class="repo-skips"><b>Repository checks unavailable</b>
+    <ul>${plan.blockers.map(text=>`<li>${h(text)}</li>`).join("")}</ul></div>`;
+  const list = keys => keys.map(key=>`<li>${h(plan.labels[key]||key)}${plan.ci?.includes(key)?' <small title="Detected in GitHub Actions">CI</small>':""}</li>`).join("");
+  const stack = [plan.node ? "Node "+plan.node : "", plan.manager,
+    ...plan.detected.filter(x=>!(x==="Node.js" && plan.node) && !(plan.manager||"").startsWith(x+"@"))].filter(Boolean);
+  return `<details class="check-plan" data-plan="${h(plan.revision)}">
+    <summary><strong>${h(title)}</strong> <span>${plan.required.length} required · ${h(plan.revision.slice(0,8))}</span>${plan.baseline?` <span>· VPS baseline · ${plan.baseline.passed} tests passed</span>`:""}</summary>
+    <div class="plan-body">
+      <p>${h(plan.runner==="vps"?"VPS · isolated Docker":plan.runner==="windows"?"Windows · Docker Desktop":"Linux · isolated runner")} · ${plan.workflows} workflow${plan.workflows===1?"":"s"} analysed. CI marks checks found in GitHub Actions.</p>
+      <div class="plan-stack">${stack.map(x=>`<span>${h(x)}</span>`).join("")}</div>
+      <h4>Required checks</h4><ol>${list(plan.required)}</ol>
+      ${plan.external.length?`<h4>Separate CI checks</h4><ul>${list(plan.external)}</ul>`:""}
+      ${plan.warnings.map(x=>`<p>${h(x)}</p>`).join("")}
+      ${plan.baseline?`<p>VPS baseline verified ${h(new Date(plan.baseline.finished).toLocaleString())}. All ${plan.required.length} required checks passed. ${plan.baseline.passed} tests passed, 0 failed, 0 skipped.</p>`:
+        verified?"<p>Verification passed for this revision. See the recorded checks for details.</p>":"<p>These are planned checks. Run verification to see results.</p>"}
+    </div></details>`;
 }
-function matches(p,key) {
-  return key==="all" || (key==="repository" && p.template==="repository") || (key==="work" ? !["review","completed","released"].includes(p.stage) : p.stage===key);
+const historyFilters=new Map();
+function filterHistory(tasks,status="all",query="") {
+  const term=query.trim().toLowerCase();
+  return tasks.filter(t=>!activeTask(t) && (status==="all"||t.status===status) &&
+    (!term||[t.title,t.brief].some(text=>text?.toLowerCase().includes(term))));
+}
+function boardTasks(p) {
+  const queue=queuedTasks(p);
+  const filters=historyFilters.get(p.id) || {status:"all",query:""};
+  const history=filterHistory(p.tasks,filters.status,filters.query);
+  const selectedId=location.hash.split("/").slice(location.hash.startsWith("#voiceos")?1:2).join("/");
+  const current=selectedId?p.tasks.find(t=>encodeURIComponent(t.id)===selectedId):queue[0]||history[0];
+  return {queue,filters,history,selectedId,current};
+}
+function historyTools(tasks,{status,query}) {
+  const statuses=new Set(tasks.map(t=>t.status));
+  if(status!=="all") statuses.add(status);
+  const label=value=>value==="review"?"In review":value.charAt(0).toUpperCase()+value.slice(1);
+  return `<div class="history-tools">
+    <input type="search" aria-label="Search task history" placeholder="Search history" data-history-search value="${h(query)}">
+    <select aria-label="Filter task history by status" data-history-filter>
+      <option value="all">All statuses</option>${[...statuses].sort().map(value=>
+        `<option value="${h(value)}" ${status===value?"selected":""}>${h(label(value))}</option>`).join("")}
+    </select></div>`;
+}
+function listCount(count,total) {
+  return count===total?`${count} task${count===1?"":"s"}`:`${count} of ${total}`;
+}
+function taskRows(p,rows,current,queue) {
+  const filtered=!queue&&p.tasks.some(t=>!activeTask(t));
+  const empty=queue?"No tasks waiting or running.":filtered?
+    'No matching tasks. <button class="button" data-clear-history>Clear filters</button>':"Finished tasks will appear here.";
+  return rows.map(t=>`<a href="${h(boardHref(p,t))}" ${t===current?'aria-current="true"':""}>
+    <strong>${taskTitle(t)}</strong><div class="task-meta">${taskStatus(t.status)}<span>${taskMode(t)}</span>${taskTime(t.updated||t.created)}</div>
+  </a>`).join("")||`<p class="list-empty">${empty}</p>`;
+}
+function taskList(p,rows,current,filters) {
+  const queue=!filters;
+  const title=queue?"Task queue":"Task history";
+  const all=queue?rows:filterHistory(p.tasks);
+  return `<section class="panel task-history">
+    <div class="paneltitle"><h2>${title}</h2><span class="run-count" role="status">${listCount(rows.length,all.length)}</span></div>
+    ${!queue&&all.length?historyTools(all,filters):""}
+    <div class="task-list" data-list="${queue?"queue":"history"}">${taskRows(p,rows,current,queue)}</div></section>`;
+}
+function updateHistory() {
+  const p=boardFromHash(), list=$('[data-list="history"]');
+  if(!p||!list) return;
+  historyFilters.set(p.id,{status:$("[data-history-filter]").value,query:$("[data-history-search]").value});
+  const {history,current,selectedId,queue}=boardTasks(p);
+  // Leave the actual input in place, including composition, caret and focus.
+  list.innerHTML=taskRows(p,history,current,false);
+  list.scrollTop=0;
+  list.closest(".task-history").querySelector(".run-count").textContent=listCount(history.length,p.tasks.length-queue.length);
+  const detail=$("#task-detail");
+  if(!selectedId&&detail.dataset.taskId!==current?.id) detail.outerHTML=taskDetail(p,current);
+}
+main.addEventListener("input",e=>{if(e.target.matches("[data-history-search]")) updateHistory();});
+main.addEventListener("change",e=>{if(e.target.matches("[data-history-filter]")) updateHistory();});
+function workerInfo() {
+  const checked=taskTime(worker.checked);
+  const status=worker.status||"VPS · Waiting for check-in";
+  const state=!checked || /paused|waiting for check-in/i.test(status)?"waiting":/running/i.test(status)?"busy":"online";
+  return `<div class="worker-info"><div class="worker-caption"><span class="worker-dot ${state}"></span><strong>Background worker</strong></div>
+    <div class="worker-state">${h(status)}</div>
+    <div class="worker-seen">${icon("clock",15)}${checked?`Last check-in ${checked}`:"Awaiting first check-in"}</div></div>`;
+}
+function verifiedTask(p) {
+  if (!p.revision || p.stage==="changed" || p.error) return;
+  return p.tasks?.find(t=>t.mode==="verify" && t.status==="passed" && t.verified_snapshot===p.revision);
+}
+function repositoryVerified(p) {
+  return !!verifiedTask(p) || (p.stage!=="changed" && !p.error && !!p.revision &&
+    p.check?.passed===true && p.check.revision===p.revision);
+}
+function boardContents(p) {
+  const {queue,history,current,filters,selectedId}=boardTasks(p);
+  const repo=p.repository, url=gitUrl(p);
+  const source=url?`<a class="task-source" href="${url}" target="_blank" rel="noopener noreferrer">${icon("repository",19)}${h(repo.slug)}</a>
+    <span>${h(repo.base)}</span>${revisionLink(p,repo.commit)}`:
+    `<span class="task-source">${icon(p.template,19)}${types[p.template]}</span><span>Local project</span>`;
+  const verified=repositoryVerified(p);
+  const newTask=sourceOnly(p)?"":`<button class="primary" data-task-new>${icon("plus")}New task</button>`;
+  const tools=`<div class="actions"><button class="button" data-details="${h(p.id)}">${icon("layers",16)}Project details</button>${newTask}</div>`;
+  return `<div class="project-heading"><a href="#projects" class="back-projects">${icon("next",15)}Projects</a>
+    ${heading(h(p.name),tools)}</div>
+    <section class="panel task-info">
+      <div class="task-meta">${source}</div>
+      ${workerInfo()}
+      ${p.error?`<p class="problem">${h(p.error)}</p>`:""}
+      ${profileDetails(repo?.check_profile,"Repository checks",verified)}
+    </section>
+    <div data-board="${h(p.id)}" class="task-layout${p.tasks.length?" has-tasks":""}${selectedId?" task-focused":""}">
+      <div class="task-column">${taskList(p,queue,current)}${taskList(p,history,current,filters)}</div>
+      ${taskDetail(p,current,selectedId&&!current?"missing":"")}</div>`;
+}
+function projectPage() {
+  const p=boardFromHash();
+  return p?boardContents(p):heading("Project unavailable")+'<section class="panel empty"><a class="button" href="#projects">Back to projects</a></section>';
+}
+function projectDetails(p) {
+  if (!p.connected) return details(p);
+  const repo=p.repository;
+  show(`${projectIcon(p)}${h(p.name)}`,`<div class="meta">${boardStatus(p)}<span>Repository</span></div>
+    <div class="actions"><a class="button" href="${gitUrl(p)}" target="_blank" rel="noopener noreferrer">${icon("repository",16)}View on GitHub</a></div>
+    <h3>Source</h3><p>${h(repo.slug)} · ${h(repo.base)} · ${revisionLink(p,repo.commit)}</p>
+    ${profileDetails(repo.check_profile)}
+    <h3>Review</h3><p>Each task uses its own worktree. Verified changes open as draft pull requests for you to review on GitHub.</p>`);
+}
+function taskForm(p,task={}) {
+  if (sourceOnly(p)) return fail(Error("Tasks are unavailable for this repository."));
+  const mode=Object.hasOwn(taskModes,task.mode)?task.mode:"maintain";
+  show(task.id?"Retry as new task":"New task",`<form id="project-task-form" data-project="${h(p.id)}">
+    <p class="form-target">${projectIcon(p)}<strong>${h(p.name)}</strong></p>
+    <fieldset aria-describedby="task-help"><legend>Mode</legend><div class="choices modes">${Object.entries(taskModes).map(([key,label])=>
+      `<label><input type="radio" name="mode" value="${key}" ${mode===key?"checked":""}>${label}</label>`).join("")}</div></fieldset>
+    <p id="task-help" role="status"></p>
+    <label>Task title<input required name="title" maxlength="100" value="${h(task.title||"")}" placeholder="Give this task a short name"></label>
+    <label>Task brief<textarea name="brief" required maxlength="4000" rows="5" aria-describedby="brief-help" placeholder="Describe the goal, any constraints and how to verify it.">${h(task.brief||"")}</textarea></label>
+    <small id="brief-help">Keep secrets and customer data out of the brief.</small>
+    <div class="actions right"><button class="button" type="button" data-close>Cancel</button><button class="primary">Queue task ${icon("arrow",16)}</button></div></form>`);
+  const form=$("#project-task-form");
+  form.dataset.requestId=crypto.randomUUID();
+  const title=form.elements.title,brief=form.elements.brief;
+  const defaultTitle=("Verify "+p.name).slice(0,100), defaultBrief="Run the automated checks and report the results without changing any files.";
+  let filledTitle=false, filledBrief=false;
+  const explain=()=>{
+    const mode=form.elements.mode.value;
+    const verify=mode==="verify";
+    const purpose=mode==="extend"?"Add a feature or expand a workflow.":"Fix a problem or refine an existing feature.";
+    $("#task-help").textContent=verify?"Run the configured checks without changing files or opening a pull request.":
+      purpose+(p.repository?" Review the changes before merging.":" Review the changes before packaging.");
+    brief.placeholder=mode==="extend"?"What should users be able to do? Describe how to check it.":
+      verify?"Describe what to verify.":"What happens now, what should change and how can we check it?";
+    if(verify) {
+      if(!title.value) { title.value=defaultTitle; filledTitle=true; }
+      if(!brief.value) { brief.value=defaultBrief; filledBrief=true; }
+    } else {
+      if(filledTitle && title.value===defaultTitle) title.value="";
+      if(filledBrief && brief.value===defaultBrief) brief.value="";
+      filledTitle=filledBrief=false;
+    }
+  };
+  form.onchange=e=>{if(e.target.name==="mode") explain();};
+  form.oninput=e=>{
+    if(e.target===title) filledTitle=false;
+    if(e.target===brief) filledBrief=false;
+    form.dataset.requestId=crypto.randomUUID();
+  };
+  explain();
+  title.focus();
+}
+async function saveTask(form,button) {
+  if(!button||button.disabled) return;
+  const cancel=form.id==="cancel-task";
+  const p=boards.find(p=>p.id===form.dataset.project);
+  if (!p) return fail(Error("Project unavailable. Refresh and try again."));
+  if (!cancel&&sourceOnly(p)) return fail(Error("Tasks are unavailable for this repository."));
+  const body=cancel?{project:p.id,id:form.dataset.id}:{project:p.id,...Object.fromEntries(new FormData(form)),request_id:form.dataset.requestId};
+  if(!cancel&&(!body.title.trim()||!body.brief.trim())) {
+    (body.title.trim()?form.elements.brief:form.elements.title).focus();
+    return fail(Error("Enter a title and a brief."));
+  }
+  button.disabled=true;
+  try {
+    const {id}=await request(cancel?"/api/tasks/cancel":"/api/tasks/new",body);
+    const synced=await refresh(true);
+    if (dialog.contains(form)) {
+      dialog.close();
+      location.hash=boardHref(p,{id});
+    }
+    notice((cancel?"Task cancelled.":"Task queued for "+p.name+".")+(synced?"":" Reconnect to see the update."));
+  } catch(err) {fail(err);}
+  finally {button.disabled=false;}
+}
+
+function workRow(p,t) {
+  const unavailable=p.error || p.stage==="changed";
+  const title=unavailable ? "Inspect project files" : t?.title || "Open project";
+  const phase=!unavailable && t?.phase && t.phase.toLowerCase()!==t.status ? t.phase : "";
+  return `<a class="work-row" href="${h(boardHref(p,unavailable?null:t))}">
+    <span class="work-copy"><strong>${h(title)}</strong><small>${h(p.name)}${phase?" · "+h(phase):""}</small></span>
+    ${boardStatus(p)}${taskTime(t?.updated||t?.created||p.updated)}</a>`;
+}
+function workPanel(title,projects,key) {
+  const rows=projects.slice(0,4).map(p=>{
+    const state=projectState(p);
+    const current=state==="review"?latestTask(p.tasks.filter(t=>t.status==="review")):
+      state==="attention"?latestTask(p.tasks):queuedTasks(p)[0];
+    return workRow(p,current);
+  }).join("");
+  return `<section class="panel"><div class="paneltitle"><h2>${title}</h2>
+    <button class="link-button" data-filter="${key}">View all ${icon("arrow",16)}</button></div>${rows}</section>`;
+}
+function overview() {
+  const metrics=[["Projects","layers","blue","all"],["Active work","activity","orange","work"],
+                 ["Needs attention","shield","red","attention"],["In review","review","purple","review"]];
+  const quick=boards.some(p=>!sourceOnly(p)) ? `<button class="button" data-quick-task>${icon("plus")}New task</button>` : "";
+  const head=`<div class="overview-head heading"><h1>Overview</h1><div class="actions">${quick}${newButton}</div></div>
+    <section class="worker-strip" aria-label="Worker status">${workerInfo()}</section>`;
+  if (!boards.length) return head+importList()+`<section class="panel empty roomy">
+    ${icon("projects",28)}<h2>Add your first project</h2>
+    <p>Paste a public or private GitHub link in New project, or start from a template.</p>
+    <a class="button" href="#templates">Browse templates ${icon("arrow",16)}</a></section>`;
+  const counts=metrics.map(([label,glyph,color,key])=>
+    `<button data-filter="${key}"><span class="tile ${color}">${icon(glyph,22)}</span><span><span>${label}</span><b>${filterProjects(boards,key).length}</b></span></button>`).join("");
+  const active=filterProjects(boards,"work").sort((a,b)=>
+    workOrder[projectState(a)]-workOrder[projectState(b)] ||
+    Date.parse(queuedTasks(a)[0]?.created)-Date.parse(queuedTasks(b)[0]?.created));
+  const attention=filterProjects(boards,"attention");
+  const review=filterProjects(boards,"review");
+  const queue=active.length ? workPanel("Active work",active,"work") : "";
+  const choices=attention.concat(review);
+  const decisions=choices.length ? workPanel(attention.length && review.length?"Action needed":
+    attention.length?"Needs attention":"In review",choices,attention.length&&review.length?"decisions":attention.length?"attention":"review") : "";
+  const recent=panel("Recent projects","projects",table(boards.slice(0,5)));
+  const activityPanel=panel("Recent activity","activity",activity(4));
+  return head+`<section class="metrics" aria-label="Project totals">${counts}</section>`+importList()+
+    (queue||decisions ? `<div class="overview-grid">${queue||decisions}${queue&&decisions?decisions:activityPanel}</div>` : "")+
+    recent+(queue&&decisions||!queue&&!decisions?activityPanel:"");
+}
+function projectResults() {
+  const rows=filterProjects(boards,filter,projectQuery);
+  if (rows.length) return table(rows);
+  if (!boards.length) return '<div class="empty">Add a project from GitHub or choose a template to get started.</div>';
+  return '<div class="empty">No projects match these filters. <button class="button" data-clear-projects>Clear filters</button></div>';
 }
 function projectList() {
-  return heading("Projects",newButton) + `<section class="panel"><div class="filters">
-   ${[["all","All projects"],["repository","Repositories"],["work","Build queue"],["review","In review"],["completed","Completed"],["released","Packaged"]].map(([key,name])=>
-      `<button data-filter="${key}" aria-pressed="${key===filter}">${name}</button>`).join("")}
-   </div>${table(projects.filter(p=>matches(p,filter)))}</section>`;
+  const filters=[["all","All projects"],["work","Active"],["attention","Needs attention"],["review","In review"],
+                 ["completed","Completed"],["repository","Repositories"],["released","Packaged"]];
+  if (filter==="decisions") filters.splice(2,0,["decisions","Action needed"]);
+  return heading("Projects",newButton) + importList() + `<section class="panel">
+    <div class="project-toolbar">
+      <label class="project-search">${icon("search",17)}<input type="search" data-project-search aria-label="Filter projects" placeholder="Filter by project or repository" autocomplete="off" value="${h(projectQuery)}"></label>
+      <div class="filters" role="group" aria-label="Project filters">
+      ${filters.map(([key,name])=>`<button data-filter="${key}" aria-pressed="${key===filter}">${name}</button>`).join("")}
+      </div></div>
+    <div id="project-results" aria-live="polite">${projectResults()}</div></section>`;
 }
+document.addEventListener("input",event=>{
+  if (event.target.matches("[data-project-search]")) {
+    projectQuery=event.target.value;
+    $("#project-results").innerHTML=projectResults();
+  }
+});
 function download(p,r) {
   return `<a class="button" download href="/download/${p.id}/${h(r.name)}">${icon("download")}${h(r.name)}</a>`;
 }
@@ -264,20 +717,19 @@ function templates() {
       <button class="button" data-new="${t}">Use template ${icon("arrow",16)}</button>
     </section>`).join("")}</div>
     <section class="panel card repo-start"><span class="tile mint">${icon("repository",24)}</span>
-      <div><h2>Existing GitHub repository</h2><p>Add a feature or maintain your codebase on a separate branch. Foundry opens a draft pull request on GitHub after checks and review.</p></div>
-      <div class="actions"><button class="button" data-new="extend">Extend ${icon("arrow",16)}</button><button class="button" data-new="maintain">Maintain ${icon("arrow",16)}</button></div>
+      <div><h2>Existing GitHub repository</h2><p>Paste a public or private repository link. Foundry imports the default branch and detects its checks.</p></div>
+      <button class="button" data-new="github">Add from GitHub ${icon("arrow",16)}</button>
     </section>`;
 }
 function guide() {
   return heading("Factory guide",newButton) + `<article class="panel guide">
   <h2>From brief to review</h2>
-  <p>Foundry keeps the queue and files in your Codex workspace. You direct the build in a Codex conversation.</p>
-  <h3>1. Choose a project</h3><p>Choose <b>Create</b> for a new web app or Python tool. Save a brief to queue the project. For an existing GitHub repository, choose <b>Extend</b> to add a feature or <b>Maintain</b> to address a bug or improve coverage. Copy the generated command into your Codex chat to register the repository. For more work on a registered branch, open <a href="#projects">Projects</a> and select <b>Request changes</b>.</p>
-  <p>A connected Codex automation can pick up queued projects and unclaimed active runs. Check the Cloud queue panel in Orchestration for receipts.</p>
-  <h3>2. Coordinate the build</h3><p>List separate changes as top-level bullets in a brief or a change request. Each change gets its own Codex worker and private copy. Workers can run in parallel when their files are independent. The full build passes through shared tests and review.</p><p>Open <a href="#orchestration">Orchestration</a>, choose your project and select <b>Set up run</b>. Choose how many tasks can be claimed at once, the time and attempt limits, and the required checks. Select <b>Copy Codex prompt</b> and paste it into this workspace’s Codex chat to start work.</p>
-  <h3>3. Track tasks and resume work</h3><p>Select a task to see its dependencies, owner, lease and handoff. A claim reserves a task for a limited time. The dashboard saves progress and activity between chats. It does not launch agents. Paste the prompt into Codex again to continue an unfinished run. Pause to revoke current claims and stop new ones, or retry a blocked run after addressing the reason shown.</p>
-  <h3>4. Check the result</h3><p>Open the project to inspect the plan, code, test log and review note. Web apps include a preview. For repositories, check the base commit and working branch. Look for skipped checks, then select <b>Review on GitHub</b> to inspect the draft pull request’s changed files. You can also inspect the local diff.</p>
-  <h3>5. Decide what happens next</h3><p>Approve a reviewed web app or Python tool to save a downloadable ZIP. Foundry opens a draft pull request for verified repository changes. Choose <b>Request changes</b> on a draft to send feedback. When you merge the verified commit on GitHub, Foundry marks the change <b>Completed</b>. Closing a PR without merging keeps it out of Completed.</p>
+  <p>Open any project in <a href="#projects">Projects</a>. Its <b>Task queue</b> shows active work first and waiting tasks in the order they were added. <b>Task history</b> keeps results, reviews and cancelled tasks.</p>
+  <h3>1. Choose a project</h3><p>Open <b>New project</b>, paste a GitHub repository link and select <b>Add project</b>. The worker can import private repositories it has permission to read. Foundry checks the default branch and queues verification when supported. Track progress in <b>Projects</b>. To start a web app or Python tool, choose <b>Template</b> instead.</p>
+  <h3>2. Queue work</h3><p>Choose <b>New task</b>. Use <b>Maintain</b> for fixes, <b>Extend</b> for features or <b>Verify only</b> to run the configured checks without editing files. Add a short title and a brief. Use one top-level bullet per distinct change.</p>
+  <h3>3. Follow progress</h3><p>The background worker checks for work about once a minute when idle. Each project shows its latest check-in. Codex assignments wait for included usage to become available. You can cancel a waiting request or retry a failed one as a new task.</p>
+  <h3>4. Review results</h3><p>Select a task to inspect agent handoffs, automated checks and review notes. Open <b>Project details</b> for source and review options. Use <b>Run details</b> when available to inspect individual assignments, pause a run or resume it.</p>
+  <h3>5. Decide what happens next</h3><p>Approve a reviewed web app or Python tool to save a ZIP in Releases. For repository changes, review the local diff or follow the verified draft link on GitHub. Foundry never merges or deploys.</p>
   <p>Keep this single-user workspace private. Only run code you trust. Keep credentials out of briefs, code and test output.</p></article>`;
 }
 
@@ -316,16 +768,16 @@ function repositoryReview(p) {
   if (!pr) return {hint:"No GitHub pull request recorded for this review."};
   if (pr.state==="empty") return {hint:"No changes to send to GitHub."};
   if (pr.state==="blocked") return {hint:"Draft pull request blocked. "+h(pr.reason || "Check GitHub access in Codex.")};
-  if (pr.state==="pending") return {hint:"Draft pull request pending. The GitHub link will appear here when ready."};
+  if (pr.state==="pending") return {hint:"The local diff is ready for review. The GitHub draft request is awaiting handoff."};
 
   // Build links from the verified repository and PR number, never from arbitrary metadata.
-  const slug = p.repository.slug;
-  const url = `https://github.com/${slug}/pull/${pr.number}`;
+  const source = gitUrl(p);
+  const url = `${source}/pull/${pr.number}`;
   if (!["open","closed","merged","diverged"].includes(pr.state) || !p.revision ||
       pr.revision!==p.revision || pr.run!==p.run?.id || pr.branch!==p.repository.branch ||
       (pr.state==="merged")!==(p.stage==="completed") ||
       !p.check?.passed || p.check.revision!==p.revision ||
-      !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*\/[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(slug) ||
+      !source ||
       !Number.isSafeInteger(pr.number) || pr.number<1 || pr.url!==url) {
     return {hint:"No matching GitHub pull request for this revision. Check the local diff."};
   }
@@ -352,8 +804,9 @@ function repositoryReview(p) {
   };
 }
 function runSummary(p,run,archived) {
+  if (sourceOnly(p)) return `<section class="panel card"><h2>Source only</h2><p>This repository needs supported checks before a run can start.</p>${profileDetails(p.repository.check_profile)}</section>`;
   const complete = ["review","completed","released"].includes(p.stage);
-  const open = `<button class="button" data-open="${p.id}">Project details ${icon("next",15)}</button>`;
+  const open = `<button class="button" data-details="${p.id}">Project details ${icon("next",15)}</button>`;
   let actions = "", hint = "";
   if (archived) {
     actions = `<a class="button" href="#orchestration/${p.id}">Back to current project</a>`;
@@ -361,7 +814,7 @@ function runSummary(p,run,archived) {
   } else if (complete || ["review","completed","released"].includes(run?.state)) {
     const review = repositoryReview(p);
     actions = review.action ? review.action + open :
-      `<button class="primary" data-open="${p.id}">${p.stage==="review"?"Review project":"Open project"} ${icon("arrow",16)}</button>`;
+      `<button class="primary" data-details="${p.id}">${p.stage==="review"?"Review project":"Open project"} ${icon("arrow",16)}</button>`;
     hint = p.stage==="changed" && protectedReview(p) ? "The local source changed. Start a new project for follow-up work." :
       p.stage==="changed" ? "Source files changed. Request changes in the project to start another run." :
       review.hint || (p.stage==="completed" ? "This change is complete. Start a new project for follow-up work." :
@@ -487,7 +940,7 @@ function queueStatus() {
   return `<section class="panel queue-status">
     <div class="paneltitle"><h2>Cloud queue</h2><span>${label}</span></div>
     <div class="queue-log">${reservation?`<p>${reservation}</p>`:""}${rows}
-    <p>These records come from the queue in this workspace. Check Scheduled in Codex for the automation’s status.</p></div></section>`;
+    <p>These records come from the queue in this workspace. Open a project to check the background worker and its task history.</p></div></section>`;
 }
 function orchestration() {
   const [,id,archive] = location.hash.split("/");
@@ -510,7 +963,7 @@ function orchestration() {
       ${history.slice().reverse().map(r=>`<option value="${h(encodeURIComponent(r.id))}" ${r===archived?"selected":""}>${h(r.id)} · ${h(runLabels[r.state]||r.state)}</option>`).join("")}
     </select>`:""}</div>`;
   return `<div class="run-heading">${heading("Orchestration",choices)}</div>` +
-    runSummary(p,run,archived) + queueStatus() + (run?workflow(run):registry());
+    `<div class="actions"><a class="button" href="${boardHref(p)}">${icon("projects",16)}Open project tasks</a></div>` + runSummary(p,run,archived) + queueStatus() + (run?workflow(run):registry());
 }
 const limits = [
   ["parallel","Parallel leases",1,3],["minutes","Lease duration (min)",1,120],
@@ -536,7 +989,7 @@ function runDialog(p,action) {
     <p>${h(p.name)}</p>
     ${action==="pause"?"<p>Pausing revokes active leases and stops new claims. Unfinished tasks will need new claims when you resume. Completed handoffs stay saved.</p>":
     `<div class="settings-grid">${fields}${security}</div>
-    <p>The budget counts task attempts. Each claim reserves a task until its lease expires. Continue in Codex to perform the work.</p>`}
+    <p>The budget counts task attempts. Each claim reserves a task until its lease expires. The background worker processes eligible tasks.</p>`}
     <div class="actions right"><button class="button" type="button" data-close>Cancel</button>
       <button class="primary">${title}</button></div></form>`);
 }
@@ -552,7 +1005,7 @@ async function saveRun(form,button) {
     await request("/api/run",body);
     if (dialog.contains(form)) dialog.close();
     await refresh(true);
-    notice(action==="pause"?"Run paused.":"Run saved. Copy the prompt to continue in Codex.");
+    notice(action==="pause"?"Run paused.":"Run saved. The background worker checks for eligible work automatically.");
   } catch(err) { fail(err); }
   finally { button.disabled = false; }
 }
@@ -562,16 +1015,60 @@ document.addEventListener("change",event=>{
   if (el.id==="run-select") location.hash="orchestration/"+flowProject+(el.value?"/"+el.value:"");
 });
 
+// Polling can replace the main view while someone is typing, scrolling a
+// queue or inspecting evidence. Keep the user's place on that route only.
+function rememberView(root) {
+  const key=el=>el.id || el.getAttribute("href") || JSON.stringify(el.dataset);
+  const detailKey=el=>el.dataset.plan || el.dataset.disclosure || el.querySelector("summary")?.textContent.trim();
+  const expanded=new Map([...root.querySelectorAll("details")].map(el=>[detailKey(el),el.open]));
+  const offsets=new Map([...root.querySelectorAll(".task-list[data-list]")].map(el=>[el.dataset.list,el.scrollTop]));
+  const active=root.contains(document.activeElement) ? document.activeElement : null;
+  const selected=active && key(active);
+  const range=active && typeof active.selectionStart==="number" ?
+    [active.selectionStart,active.selectionEnd,active.selectionDirection] : null;
+  const scroll=root.scrollTop;
+  return ()=>{
+    for (const el of root.querySelectorAll("details")) {
+      const id=detailKey(el);
+      if (id && expanded.has(id)) el.open=expanded.get(id);
+    }
+    for (const el of root.querySelectorAll(".task-list[data-list]"))
+      if (offsets.has(el.dataset.list)) el.scrollTop=offsets.get(el.dataset.list);
+    if (active) {
+      const next=[...root.querySelectorAll("a,button,input,textarea,select,summary,[tabindex]")].find(el=>
+        el.tagName===active.tagName && (active.tagName==="SUMMARY" ?
+          detailKey(el.parentElement)===detailKey(active.parentElement) : key(el)===selected));
+      next?.focus({preventScroll:true});
+      if (next && range && typeof next.selectionStart==="number") next.setSelectionRange(...range);
+    }
+    root.scrollTop=scroll;
+  };
+}
 function render() {
   const hash = location.hash.slice(1);
-  page = hash.startsWith("orchestration/") ? "orchestration" : Object.hasOwn(nav,hash) ? hash : "overview";
-  document.title = nav[page]+" · Foundry";
-  $("#page").textContent = nav[page];
-  $("#navigation").innerHTML = Object.entries(nav).map(([key,label])=>
+  const restore=renderedHash===hash ? rememberView(main) : null;
+  renderedHash=hash;
+  page = hash.startsWith("orchestration/") ? "orchestration" : /^(?:project\/|voiceos(?:\/|$))/.test(hash) ? "project" : Object.hasOwn(nav,hash) ? hash : "overview";
+  const title=page==="project"?boardFromHash()?.name||"Project":pageTitles[page];
+  document.title = title+" · Foundry";
+  $("#page").textContent = page==="project"?"Projects":title;
+  const section = page==="project" ? "projects" : page;
+  const navigation = Object.entries(nav).map(([key,label])=>
     (key==="overview"?'<h4>Workspace</h4>':key==="templates"?'<h4>Resources</h4>':"")+
-    `<a href="#${key}" ${page===key?'aria-current="page"':""}>${icon(key,19)}${label}${key==="projects"?`<small>${projects.length}</small>`:""}</a>`).join("");
+    `<a href="#${key}" ${section===key?'aria-current="page"':""}>${icon(key,19)}${label}${key==="projects"?`<small>${boards.length}</small>`:""}</a>`).join("") +
+    (location.origin === "https://foundry.amintronics.uk" ? `<h4>Account</h4>
+      <a href="/account/password">${icon("shield",19)}Password</a>
+      <a href="/oauth2/logout">${icon("logout",19)}Sign out</a>` : "");
+  if (navigation!==navigationMarkup) {
+    const restoreNav=rememberView($("#navigation"));
+    $("#navigation").innerHTML=navigation;
+    navigationMarkup=navigation;
+    restoreNav();
+  }
+  syncMenu();
   graphSize.disconnect();
-  main.innerHTML = ({overview,orchestration,projects:projectList,activity:()=>heading("Activity")+'<section class="panel">'+activity()+'</section>',releases,templates,guide})[page]();
+  main.innerHTML = ({overview,project:projectPage,orchestration,projects:projectList,activity:()=>heading("Activity")+'<section class="panel">'+activity()+'</section>',releases,templates,guide})[page]();
+  restore?.();
   if ($('.graph')) graphSize.observe($('.graph'));
 }
 function show(title, content, style="") {
@@ -584,75 +1081,125 @@ function show(title, content, style="") {
   dialog.scrollTop = 0;
   dialog.querySelector("input:not([type=radio]), textarea, button[data-close]")?.focus();
 }
-function newProject(type) {
-  const mode = type==="extend" || type==="maintain" ? type : "create";
-  show("New project", String.raw`
-    <fieldset><legend>Mode</legend><div class="choices modes">${Object.entries(modes).map(([key,label])=>
-      `<label><input type="radio" name="mode" value="${key}" ${mode===key?"checked":""}>${label}</label>`).join("")}</div></fieldset>
-    <form id="create">
-    <label>Project name<input name="name" placeholder="e.g. Meeting cost calculator" required maxlength="72"></label>
-    <fieldset id="template-options"><legend>Template</legend><div class="choices">${["web","python"].map(key=>
-      `<label><input type="radio" name="template" value="${key}" ${(type==="python"?"python":"web")===key?"checked":""}>${icon(key,19)}${types[key]}</label>`).join("")}</div></fieldset>
-    <fieldset id="repo-options" hidden disabled>
-      <label>GitHub repository<input name="repo" placeholder="owner/repository" pattern="[a-zA-Z0-9][a-zA-Z0-9\x2D]*/[a-zA-Z0-9_.\x2D]+" title="Enter the owner and repository separated by a slash" required maxlength="150" spellcheck="false"></label>
-      <div class="repo-fields">
-        <label>New project ID<input name="key" placeholder="diary-export" pattern="[a-z0-9]+(\x2D[a-z0-9]+)*" title="Use lowercase letters, digits and single hyphens." required maxlength="64" spellcheck="false"></label>
-        <label>Check profile<select name="profile"><option value="node">Node.js</option><option value="voiceos">VoiceOS</option></select></label>
-      </div>
-      <label class="split-option"><input name="split" type="checkbox">Assign frontend and database tasks to separate agents</label>
-    </fieldset>
-    <label>Project brief<textarea required name="brief" maxlength="6000" rows="4"></textarea></label>
-    <small>For separate agents, list each change on a new line starting with a dash and a space.</small>
-    <p id="create-hint"></p>
-    <div class="actions right"><button class="button" type="button" data-close>Cancel</button><button class="primary" id="create-next"></button></div>
-    </form>
-    <div class="handoff" id="repo-command" hidden><b>Register from Codex</b>
-      <p>Ask Codex to run this in the Foundry directory. The dashboard only prepares the command.</p>
-      <code id="prompt"></code><div class="actions right"><button class="button" data-copy-command>${icon("copy",16)}Copy command</button></div>
-    </div>`);
-  const form = $("#create");
-  function updateMode() {
-    const mode = dialog.querySelector('[name="mode"]:checked').value;
-    const repo = mode!=="create";
-    for (const [selector, hide] of [["#repo-options",!repo],["#template-options",repo]]) {
-      const group = $(selector);
-      group.hidden = group.disabled = hide;
-    }
-    form.elements.name.placeholder = repo ? "e.g. Workshop diary export" : "e.g. Meeting cost calculator";
-    form.elements.brief.placeholder = {
-      create:"Who will use it? What should it do? Include examples or acceptance criteria.",
-      extend:"Describe the feature, the affected users and how to check the new behavior.",
-      maintain:"Describe the issue, reproduction steps and expected behavior."
-    }[mode];
-    $("#create-hint").textContent = repo
-      ? "Use a new ID for a separate branch. To continue a registered branch, open its project and request changes."
-      : "A scheduled Codex run can pick up this brief. You’ll also get a prompt to start it in chat.";
-    $("#create-next").innerHTML = (repo?"Prepare command":"Create project")+" "+icon("arrow",16);
-  }
-  for (const radio of dialog.querySelectorAll('[name="mode"]')) radio.onchange = updateMode;
-  dialog.querySelector(".modes").oninput = form.oninput = ()=>{
-    $("#repo-command").hidden = true;
-    $("#error").textContent = "";
-  };
-  updateMode();
-  form.elements.name.focus();
+function importMessage(row) {
+  return row.message || (row.status==="failed" ? "Foundry couldn’t import this repository." :
+    row.status==="running" ? "Importing the default branch…" : "Waiting for the background worker…");
 }
-function prepareCommand({name,repo,key,profile,brief,split}) {
-  if (projects.some(p=>p.id===key)) return fail(Error("This project ID is already in use. Choose a new ID or request changes in the existing project."));
-  if (!name.trim() || !brief.trim() || name.trim().startsWith("-")) return fail(Error("Enter a project name beginning with text and a nonempty brief."));
-  // This is inert text for the user, never submitted to the dashboard server.
-  const quote = text=>"'"+text.trim().replaceAll("'","'\\''")+"'";
-  const mode = dialog.querySelector('[name="mode"]:checked').value;
-  $("#prompt").textContent = `python3 -B repository.py add ${quote(name)} --id ${quote(key)} --repo ${quote(repo)} --mode ${quote(mode)} --profile ${quote(profile)}${split?" --split":""} --brief=${quote(brief)}`;
-  $("#repo-command").hidden = false;
-  const copy = $("[data-copy-command]");
-  copy.innerHTML = icon("copy",16)+"Copy command";
-  copy.focus();
+function importList() {
+  const pending=imports.filter(row=>["queued","running","failed"].includes(row.status));
+  if (!pending.length) return "";
+  return `<section class="panel import-list" aria-label="GitHub imports">
+    <div class="paneltitle"><h2>GitHub imports</h2></div>
+    ${pending.map(row=>`<div class="import-row">
+      <span class="tile mint">${icon("repository",19)}</span>
+      <div class="import-copy"><strong>${h(row.slug)}</strong><p>${h(importMessage(row))}</p></div>
+      ${taskStatus(row.status)}
+      ${row.status==="failed"?`<div class="actions">
+        <button class="button" data-import-retry="${h(row.id)}">Retry</button>
+        <button class="button" data-import-dismiss="${h(row.id)}">Dismiss</button></div>`:""}
+    </div>`).join("")}</section>`;
+}
+function newProject(type) {
+  const template=type==="web" || type==="python";
+  show("New project", `
+    <fieldset id="project-source"><legend>Project source</legend><div class="choices">
+      <label><input type="radio" name="source" value="github" ${template?"":"checked"}>${icon("repository",18)}GitHub</label>
+      <label><input type="radio" name="source" value="template" ${template?"checked":""}>${icon("templates",18)}Template</label>
+    </div></fieldset>
+    <form id="import-project" autocomplete="off" ${template?"hidden":""}>
+      <label>GitHub repository URL<input name="url" type="url" placeholder="https://github.com/owner/repo" required maxlength="200"
+        autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="import-help import-status error"></label>
+      <p id="import-help">Paste a public repository link or a private one that Foundry’s connected GitHub account can read. No access token needed.</p>
+      <p id="import-status" role="status"></p>
+      <div class="actions right"><button class="button" type="button" data-close>Cancel</button>
+        <button class="primary" id="import-submit">Add project ${icon("arrow",16)}</button></div>
+    </form>
+    <form id="create" ${template?"":"hidden"}>
+      <label>Project name<input name="name" placeholder="e.g. Meeting cost calculator" required maxlength="72"></label>
+      <fieldset><legend>Template</legend><div class="choices">${["web","python"].map(key=>
+        `<label><input type="radio" name="template" value="${key}" ${(type==="python"?"python":"web")===key?"checked":""}>${icon(key,19)}${types[key]}</label>`).join("")}</div></fieldset>
+      <label>Project brief<textarea required name="brief" maxlength="6000" rows="4" placeholder="Who will use it? What should it do? Include examples or acceptance criteria."></textarea></label>
+      <small>For separate agents, list each change on a new line starting with a dash and a space.</small>
+      <div class="actions right"><button class="button" type="button" data-close>Cancel</button><button class="primary" id="create-next">Create project ${icon("arrow",16)}</button></div>
+    </form>`);
+  const form=$("#import-project");
+  $("#project-source").onchange=e=>{
+    form.hidden=e.target.value!=="github";
+    $("#create").hidden=!form.hidden;
+    $("#error").textContent="";
+  };
+  form.oninput=()=>{
+    $("#error").textContent="";
+    if (form.dataset.job) {
+      delete form.dataset.job;
+      $("#import-status").classList.remove("problem");
+      $("#import-status").textContent="";
+      $("#import-submit").textContent="Add project";
+    }
+  };
+  $("#create").oninput=()=>$("#error").textContent="";
+  (template?$("#create").elements.name:form.elements.url).focus();
+}
+function importBusy(form,busy) {
+  form.elements.url.readOnly=busy;
+  $("#project-source").disabled=busy;
+  $("#import-submit").disabled=busy;
+  $("#import-submit").textContent=busy?"Adding…":"Add project";
+  form.querySelector("[data-close]").textContent=busy?"Close":"Cancel";
+}
+function updateImport(form, row=imports.find(item=>item.id===form.dataset.job)) {
+  if (!dialog.open || !dialog.contains(form) || form.hidden) return;
+  const project=row?.project || form.dataset.project;
+  const board=boards.find(p=>p.id===project);
+  if (board) {
+    dialog.close();
+    location.hash=boardHref(board);
+    return;
+  }
+  if (!row || form.dataset.state===row.status) return;
+  form.dataset.state=row.status;
+  const failed=row.status==="failed";
+  const status=$("#import-status");
+  status.classList.toggle("problem",failed);
+  status.textContent=failed ? importMessage(row) : row.status==="ready" ? "Opening project…" :
+    importMessage(row)+" You can close this window and follow progress in Projects.";
+  if (failed) {
+    importBusy(form,false);
+    $("#import-submit").textContent="Retry";
+  }
+}
+async function importProject(form) {
+  if ($("#import-submit").disabled) return;
+  const url=form.elements.url.value.trim();
+  if (!githubLink.test(url)) {
+    form.elements.url.focus();
+    return fail(Error("Paste a link like https://github.com/owner/repo without credentials, extra paths or query parameters."));
+  }
+  $("#error").textContent="";
+  $("#import-status").classList.remove("problem");
+  $("#import-status").textContent="";
+  delete form.dataset.job;
+  delete form.dataset.state;
+  importBusy(form,true);
+  try {
+    const row=await request("/api/import",{url});
+    if (dialog.open && dialog.contains(form)) {
+      form.dataset.job=row.id;
+      form.dataset.project=row.project||"";
+      updateImport(form,row);
+    }
+    await refresh(true);
+  } catch(err) {
+    if (dialog.open && dialog.contains(form)) {
+      importBusy(form,false);
+      fail(err);
+    } else notice(err.message);
+  }
 }
 function repositoryDetails(p, hint) {
   const repo = p.repository;
   const changes = repo.changes || [];
-  const checks = p.check?.steps || [];
+  const checks = p.check?.steps || verifiedTask(p)?.checks || [];
   const skipped = p.check?.skipped || [];
   const changeList = changes.map(change=>{
     const path = h(change.path);
@@ -664,8 +1211,8 @@ function repositoryDetails(p, hint) {
   return `<section class="repo-facts">
     <strong>${icon("repository",17)}${h(repo.slug)}</strong>
     <dl><div><dt>Base</dt><dd>${h(repo.base)} · <code title="${h(repo.commit)}">${h(repo.commit?.slice(0,10))}</code></dd></div>
-        <div><dt>Branch</dt><dd>${h(repo.branch)}</dd></div>
-        <div><dt>Checks</dt><dd>${h(repo.profile)}</dd></div></dl>
+        <div><dt>Branch</dt><dd>${h(repo.branch)}</dd></div></dl>
+    ${profileDetails(repo.check_profile, "Repository checks",repositoryVerified(p))}
     ${hint?`<p role="status">${hint}</p>`:""}
     ${p.stage==="changed" ? `<p>Files have changed. ${protectedReview(p)?"Start a new project for follow-up work.":"Request changes to verify the current revision."}</p>` : ""}
     ${p.error ? "" : changes.length ? `<details><summary>Changed files · ${changes.length}</summary>${changeList}</details>` : "<p>No changes against the base commit.</p>"}
@@ -708,17 +1255,18 @@ function details(p) {
   const ready = p.stage==="review", done = p.stage==="released", completed = p.stage==="completed";
   const repo = p.template==="repository";
   const github = repositoryReview(p);
-  const action = repo && (ready || protectedReview(p)) ? github.action || "" : ready ? `<button class="primary" data-approve>${icon("releases")}Approve &amp; package</button>` :
+  const action = sourceOnly(p) ? `<a class="button" href="${gitUrl(p)}" target="_blank" rel="noopener noreferrer">${icon("repository",16)}View on GitHub</a>` :
+    repo && (ready || protectedReview(p)) ? github.action || "" : ready ? `<button class="primary" data-approve>${icon("releases")}Approve &amp; package</button>` :
     done ? download(p,p.releases.at(-1)) : `<button class="primary" data-copy>${icon("copy")}Copy Codex prompt</button>`;
   const diff = repo && !p.error ? `<button class="${(ready||completed) && !github.action?"primary":"button"}" data-diff>${icon("diff")}${ready||completed?"Local diff":"View diff"}</button>` : "";
   const preview = (ready||done) && p.template==="web" ? `<button class="button" data-preview>${icon("eye")}Preview app</button>` : "";
-  const handoff = ready || done || protectedReview(p) ? "" : `<div class="handoff"><b>Build in Codex</b>
-      <p>Use this prompt to build manually in Codex. Scheduled runs can also pick up eligible work.</p>
+  const handoff = ready || done || protectedReview(p) || sourceOnly(p) ? "" : `<div class="handoff"><b>Build in Codex</b>
+      <p>Use this prompt for manual coordination in Codex. The background worker handles queued tasks.</p>
       <code id="prompt">${h(p.prompt)}</code></div>`;
   const review = ready||done||completed ? `<h3>Review note</h3><p>${h(p.review)}</p>` : "";
   const log = p.check ? `<details><summary>Test log · ${tests(p)}</summary><pre>${h(p.check.log)}</pre></details>` : "";
   show(`${projectIcon(p)}${h(p.name)}`, `<div class="meta">${stage(p)}<span class="type">${icon(p.template,16)}${types[p.template]}${repo?" · "+modeLabel(p):""}</span><span>${tests(p)}</span></div>
-    <div class="actions">${action}${diff}${preview}<a class="button" href="#orchestration/${p.id}">${icon("orchestration",16)}Orchestration</a>${protectedReview(p)?"":'<button class="button" data-revise>Request changes</button>'}</div>
+    <div class="actions">${action}${diff}${preview}<a class="button" href="#orchestration/${p.id}">${icon("orchestration",16)}Orchestration</a>${protectedReview(p)||sourceOnly(p)?"":'<button class="button" data-revise>Request changes</button>'}</div>
     ${p.error?`<p class="problem">${h(p.error)}</p>`:""}
     ${p.repository?repositoryDetails(p, github.hint):""}${handoff}<h3>Project brief</h3><p>${h(p.brief)}</p>
     ${p.feedback.length?'<h3>Change requests</h3>'+p.feedback.map(n=>`<p>${h(n)}</p>`).join(""):""}
@@ -730,13 +1278,51 @@ function details(p) {
     <small>${repo?h(p.repository?.workdir||""):"projects/"+p.id+"/app/"}</small>`,"detail");
 }
 const back = '<button type="button" class="button" data-back>Back to project</button>';
-function search() {
-  show("Search projects", '<input type="search" id="query" placeholder="Find a project or repository" aria-label="Search projects"><div id="results"></div>');
-  const q = $("#query");
-  q.oninput = () => {
-    const term = q.value.trim().toLowerCase();
-    const rows = projects.filter(p=>[p.name,p.brief,p.id,p.repository?.slug,p.repository?.branch].join(" ").toLowerCase().includes(term));
-    $("#results").innerHTML = rows.map(p=>`<button data-open="${p.id}" class="result">${projectIcon(p)}<strong>${h(p.name)}</strong>${stage(p)}</button>`).join("") || '<p>No matching projects.</p>';
+function search(forTask=false) {
+  const title=forTask?"Choose a project":"Search projects and tasks";
+  show(title,`<input type="search" id="query" role="combobox" aria-autocomplete="list" aria-expanded="true"
+    aria-controls="results" autocomplete="off" aria-label="${title}"
+    placeholder="${forTask?"Find a project for your task":"Find a project, repository or task"}">
+    <div id="results" role="listbox" aria-label="Search results"></div>`);
+  const q=$("#query"), results=$("#results");
+  let index=0;
+  function choose(i) {
+    const items=results.querySelectorAll(".result");
+    if (!items.length) return;
+    items[index]?.setAttribute("aria-selected","false");
+    index=(i+items.length)%items.length;
+    items[index].setAttribute("aria-selected","true");
+    q.setAttribute("aria-activedescendant",items[index].id);
+    items[index].scrollIntoView({block:"nearest"});
+  }
+  q.oninput=()=>{
+    const term=q.value.trim().toLowerCase();
+    const rows=boards.filter(p=>(!forTask||!sourceOnly(p)) &&
+      [p.name,p.brief,p.id,p.repository?.slug,p.repository?.branch].join(" ").toLowerCase().includes(term));
+    const tasks=forTask||!term ? [] : boards.flatMap(p=>p.tasks.filter(t=>
+      [t.title,t.id,t.branch,t.brief].join(" ").toLowerCase().includes(term)).map(t=>({p,t})));
+    const group=(name,links)=>links.length ?
+      `<div role="group" aria-label="${name}"><h3 class="result-group">${name}</h3>${links.join("")}</div>`:"";
+    let id=0;
+    const attrs=()=>`id="result-${++id}" class="result" role="option" aria-selected="false" tabindex="-1"`;
+    results.innerHTML=group("Projects",rows.map(p=>
+      `<button data-${forTask?"create-for":"open"}="${h(p.id)}" ${attrs()}>${projectIcon(p)}<strong>${h(p.name)}</strong>${boardStatus(p)}</button>`))+
+      group("Tasks",tasks.map(({p,t})=>
+        `<a href="${h(boardHref(p,t))}" ${attrs()}>${icon("activity",18)}<strong>${h(p.name)} · ${taskTitle(t)}</strong>${taskStatus(t.status)}</a>`)) ||
+      `<p role="status">No matching ${forTask?"projects":"projects or tasks"}.</p>`;
+    q.removeAttribute("aria-activedescendant");
+    index=0;
+    choose(0);
+  };
+  q.onkeydown=event=>{
+    if (event.isComposing) return;
+    if (event.key==="ArrowDown"||event.key==="ArrowUp") {
+      event.preventDefault();
+      choose(index+(event.key==="ArrowDown"?1:-1));
+    } else if (event.key==="Enter") {
+      event.preventDefault();
+      results.querySelector('[aria-selected="true"]')?.click();
+    }
   };
   q.oninput();
   q.focus();
@@ -757,31 +1343,122 @@ async function save(path,body,button) {
     if (!dialog.contains(button)) return;
     const p = projects.find(p=>p.id===id);
     if (!p) throw Error("Refresh to see the project.");
-    details(p);
+    if (path==="/api/new") { dialog.close(); location.hash=boardHref(p); }
+    else details(p);
   } catch(err) { fail(err); }
   finally { button.disabled = false; }
 }
-function toggleMenu() {
-  document.body.classList.toggle(matchMedia("(max-width: 840px)").matches ? "menuopen" : "collapsed");
+function mobileMenu() { return matchMedia("(max-width: 840px)").matches; }
+function syncMenu() {
+  const mobile=mobileMenu();
+  if (!mobile) document.body.classList.remove("menuopen");
+  const expanded=mobile?document.body.classList.contains("menuopen"):!document.body.classList.contains("collapsed");
+  $("#menu").setAttribute("aria-expanded",String(expanded));
+  $("#side").inert=!expanded;
+  $("#workspace").inert=mobile && expanded;
 }
+function closeMenu() {
+  if (!document.body.classList.contains("menuopen")) return;
+  document.body.classList.remove("menuopen");
+  syncMenu();
+  $("#menu").focus({preventScroll:true});
+}
+function toggleMenu() {
+  if (mobileMenu() && document.body.classList.contains("menuopen")) return closeMenu();
+  document.body.classList.toggle(mobileMenu() ? "menuopen" : "collapsed");
+  syncMenu();
+  if (mobileMenu()) $("#side a[aria-current]")?.focus();
+}
+window.addEventListener("resize",syncMenu);
 document.addEventListener("click", async event=>{
   const el = event.target.closest("a,button");
   if (!el) return;
   const d = el.dataset;
   try {
+    if (el.id==="skip-main") {
+      event.preventDefault();
+      closeMenu();
+      main.focus({preventScroll:true});
+      window.scrollTo(0,0);
+      return;
+    }
     if (el.matches("a[href^='#']")) {
       if (dialog.open) dialog.close();
-      if (el.hash==="#projects") { filter="all"; if(page==="projects") render(); }
-      document.body.classList.remove("menuopen");
+      if (el.hash==="#projects") {
+        if (el.closest("#navigation") || page!=="project") { filter="all"; projectQuery=""; }
+        if(page==="projects") render();
+      }
+      closeMenu();
     }
     if (el.id==="menu" || el.id==="scrim") toggleMenu();
     if (el.id==="search") search();
+    if ("quickTask" in d) search(true);
+    if ("createFor" in d) {
+      const project=boards.find(p=>p.id===d.createFor);
+      if (!project) throw Error("Project unavailable. Refresh and try again.");
+      taskForm(project);
+    }
+    if ("clearHistory" in d) {
+      const search=$("[data-history-search]");
+      search.value="";
+      $("[data-history-filter]").value="all";
+      updateHistory();
+      search.focus();
+    }
+    if ("taskNew" in d) taskForm(boardFromHash(),{mode:d.taskNew});
+    if ("taskRetry" in d) {
+      const p=boardFromHash();
+      taskForm(p,p.tasks.find(t=>t.id===d.taskRetry));
+    }
+    if ("taskCancel" in d) {
+      const p=boardFromHash(),task=p.tasks.find(t=>t.id===d.taskCancel);
+      if(task?.status!=="queued") throw Error("This task has already left the queue.");
+      show("Cancel queued task?",`<form id="cancel-task" data-id="${h(task.id)}" data-project="${h(p.id)}">
+        <p>Remove <strong>${taskTitle(task)}</strong> from the queue for ${h(p.name)}? It will stay in task history.</p>
+        <div class="actions right"><button type="button" class="button" data-close>Keep queued</button><button class="primary">Cancel task</button></div></form>`);
+    }
     if ("new" in d) newProject(d.new);
-    if ("open" in d) details(projects.find(p=>p.id===d.open));
+    if ("importRetry" in d) {
+      const row=imports.find(r=>r.id===d.importRetry && r.status==="failed");
+      if (!row) throw Error("Refresh the project list and try again.");
+      newProject("github");
+      const form=$("#import-project");
+      form.elements.url.value="https://github.com/"+row.slug;
+      return importProject(form);
+    }
+    if ("importDismiss" in d) {
+      el.disabled=true;
+      try {
+        await request("/api/import/dismiss",{id:d.importDismiss});
+        await refresh(true);
+      } finally { el.disabled=false; }
+    }
+    if ("savedDiff" in d) {
+      const p=boardFromHash(),t=p.tasks.find(t=>t.id===d.savedDiff);
+      const file=await request("/api/task-diff/"+p.id+"/"+encodeURIComponent(t.id));
+      if(file.revision!==t.verified_snapshot) throw Error("Review changed. Refresh the project.");
+      if(el.isConnected&&!dialog.open) {
+        show(`${icon("diff")}${taskTitle(t)} · Saved diff`,`<p class="patch-base">${h(t.branch)}</p><pre id="patch"></pre>`,"wide");
+        renderPatch(file.text);
+      }
+    }
+    if ("details" in d) projectDetails(boards.find(p=>p.id===d.details));
+    if ("open" in d) {
+      if(dialog.open) dialog.close();
+      const project=boards.find(p=>p.id===d.open);
+      if (!project) throw Error("Project unavailable. Refresh and try again.");
+      location.hash=boardHref(project);
+    }
     if ("filter" in d) {
       filter=d.filter;
       if (page==="projects") render();
-      else location.hash="projects";
+      else { projectQuery=""; location.hash="projects"; }
+    }
+    if ("clearProjects" in d) {
+      filter="all";
+      projectQuery="";
+      render();
+      $("[data-project-search]")?.focus();
     }
     if ("close" in d) dialog.close();
     if ("back" in d) details(projects.find(p=>p.id===selected.id));
@@ -816,8 +1493,8 @@ document.addEventListener("click", async event=>{
         show("Copy Codex prompt",`<code id="prompt">${h(p.prompt)}</code><div class="actions right"><button class="primary" data-copy>Copy Codex prompt</button></div>`);
       }
     }
-    if ("copy" in d || "copyCommand" in d) {
-      const copied = "copyCommand" in d ? "Command copied" : "Prompt copied";
+    if ("copy" in d) {
+      const copied = "Prompt copied";
       try {
         await navigator.clipboard.writeText($("#prompt").textContent);
         el.textContent=copied;
@@ -833,10 +1510,11 @@ document.addEventListener("click", async event=>{
 });
 dialog.addEventListener("submit",event=>{
   event.preventDefault();
+  if (event.target.matches("#project-task-form,#cancel-task")) return saveTask(event.target,event.submitter);
   if (event.target.id==="run-form") return saveRun(event.target,event.submitter);
+  if (event.target.id==="import-project") return importProject(event.target);
   const body = Object.fromEntries(new FormData(event.target));
-  if (event.target.id==="create" && !$("#repo-options").disabled) prepareCommand(body);
-  else if (event.target.id==="create") save("/api/new",body,event.submitter);
+  if (event.target.id==="create") save("/api/new",body,event.submitter);
   else save("/api/revise",{...body,id:selected.id,version:selected.version},event.submitter);
 });
 dialog.addEventListener("close",()=>dialog.replaceChildren());
@@ -847,17 +1525,67 @@ dialog.addEventListener("click",e=>{
   }
 });
 document.addEventListener("keydown",event=>{
-  if (event.key==="Escape") document.body.classList.remove("menuopen");
-  if (!dialog.open && (event.key==="/" || ((event.ctrlKey||event.metaKey) && event.key==="k"))) {
+  if (dialog.open || event.isComposing || event.defaultPrevented) return;
+  if (event.key==="Escape") return closeMenu();
+  if (event.target.matches?.("input,textarea,select") || event.target.isContentEditable) return;
+  if (event.key==="/" || ((event.ctrlKey||event.metaKey) && event.key==="k")) {
     event.preventDefault();
+    closeMenu();
     search();
   }
 });
 $("#menu").innerHTML=icon("menu",19);
 $("#help").innerHTML=icon("help",20);
-$("#search").innerHTML=icon("search",16)+'<span>Search projects</span><kbd>/</kbd>';
-$("#search").setAttribute("aria-label","Search projects");
-window.addEventListener("hashchange",()=>{ dialog.close(); render(); window.scrollTo(0,0); });
+$("#search").innerHTML=icon("search",16)+'<span>Search projects and tasks</span><kbd>/</kbd>';
+$("#search").setAttribute("aria-label","Search projects and tasks");
+$("#search").setAttribute("aria-keyshortcuts","/ Control+k Meta+k");
+let boardPosition;
+function rememberBoard() {
+  const board=$(".task-layout[data-board]");
+  if(!board || board.dataset.board!==boardFromHash()?.id) {
+    boardPosition=undefined;
+    return;
+  }
+  if(board.classList.contains("task-focused") && matchMedia("(max-width: 760px)").matches) {
+    // A direct link has no previous scroll position. Return to that task's row.
+    boardPosition??={id:board.dataset.board,link:board.querySelector(".task-list a[aria-current]")?.hash};
+    return;
+  }
+  boardPosition={id:board.dataset.board,y:window.scrollY,link:document.activeElement?.closest(".task-list a")?.hash||location.hash,
+    offsets:new Map([...board.querySelectorAll("[data-list]")].map(list=>[list.dataset.list,list.scrollTop]))};
+}
+function focusBoard() {
+  const board=$(".task-layout[data-board]");
+  if(!board) return false;
+  if(board.classList.contains("task-focused") && matchMedia("(max-width: 760px)").matches) {
+    const detail=$("#task-detail");
+    const target=detail.querySelector(".task-back") || detail.querySelector("a,button") || detail;
+    target.focus({preventScroll:true});
+    window.scrollTo(0,0);
+    if(target.getBoundingClientRect().bottom>window.innerHeight-16) detail.scrollIntoView({block:"start"});
+    return true;
+  }
+  if(boardPosition?.id!==board.dataset.board) return false;
+  const link=[...board.querySelectorAll(".task-list a")].find(a=>a.hash===boardPosition.link);
+  if(!boardPosition.offsets) {
+    link?.focus({preventScroll:true});
+    link?.scrollIntoView({block:"nearest"});
+    return !!link;
+  }
+  for(const list of board.querySelectorAll("[data-list]"))
+    list.scrollTop=boardPosition.offsets.get(list.dataset.list)||0;
+  link?.focus({preventScroll:true});
+  window.scrollTo(0,boardPosition.y);
+  return true;
+}
+window.addEventListener("hashchange",()=>{
+  rememberBoard();
+  closeMenu();
+  dialog.close();
+  render();
+  main.focus({preventScroll:true});
+  if (!focusBoard()) window.scrollTo(0,0);
+});
 document.addEventListener("click", e=>{ if (e.target.closest("[data-reconnect]")) wake(); });
 document.addEventListener("visibilitychange", wake);
 window.addEventListener("focus", wake);

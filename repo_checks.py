@@ -14,14 +14,11 @@ import subprocess
 import tempfile
 
 import factory as f
-
+import check_profiles as profiles
 
 TOOLS = f.ROOT / ".cloud"
-PNPM = "11.19.0"
-VOICE = {
-    "typecheck": "tsc --noEmit", "lint": "eslint .", "prompts:check": "tsx scripts/prompts.ts check",
-    "test:unit": "vitest run", "test:ci": "vitest run --mode integration", "build": "tsc -p tsconfig.build.json",
-}
+PNPM = profiles.PNPM
+VOICE = profiles.VOICE
 
 # Vitest 5 writes a file even without --outputFile. Read the file inside
 # the sandbox and forward only its bytes on a separate stdout channel.
@@ -70,7 +67,7 @@ integration().catch(() => { process.exitCode = 70; });
 def validate(p, files):
     """Do not turn package scripts, repository config or briefs into shell commands."""
     profile = p["repository"]["profile"]
-    if profile not in {"node", "voiceos"}:
+    if profile not in {"node", "voiceos", "static"}:
         raise f.Problem("Unsupported repository verification profile.")
     for name in files:
         parts = name.split("/")
@@ -78,6 +75,22 @@ def validate(p, files):
                 or (s.startswith(".env") and s != ".env.example") for s in parts)
                 or "\\" in name or "\0" in name):
             raise f.Problem("Unsafe source path, dependency directory or local configuration in the snapshot.")
+    repo = p["repository"]
+    hokm = repo.get("slug","").casefold() == profiles.HOKM_SLUG.casefold()
+    if hokm and "check_profile" not in repo:
+        raise f.Problem("Register Hokm with automatic checks.")
+    if profile == "static" and "check_profile" not in repo:
+        raise f.Problem("Register static sites with automatic checks.")
+    if "check_profile" in repo:
+        try:
+            expected = profiles.require_ready(profiles.analyse(repo["slug"], repo["commit"], files,
+                                               unit_only=profile == "voiceos" and not repo["postgres"]))
+        except ValueError as exc:
+            raise f.Problem(str(exc)) from None
+        if profile != expected["profile"] or profiles.public_plan(expected) != repo["check_profile"]:
+            raise f.Problem("Verification inputs changed. Review the generated profile on a fresh base.")
+    if profile == "static":
+        return False, {}
     try:
         pkg = json.loads(files["package.json"])
         scripts = pkg["scripts"]
@@ -93,8 +106,9 @@ def validate(p, files):
         raise f.Problem("The Node profile supports node --test or vitest run.")
     dependencies = any(pkg.get(k) for k in ("dependencies", "devDependencies", "optionalDependencies"))
     install = profile == "voiceos" or scripts.get("test") == "vitest run" or dependencies
-    if install and (not files.get("pnpm-lock.yaml") or pkg.get("packageManager") != f"pnpm@{PNPM}"):
-        raise f.Problem(f"Pin pnpm@{PNPM} and provide pnpm-lock.yaml for offline verification.")
+    version = "10.32.1" if hokm else PNPM
+    if install and (not files.get("pnpm-lock.yaml") or pkg.get("packageManager") != f"pnpm@{version}"):
+        raise f.Problem(f"Pin pnpm@{version} and provide pnpm-lock.yaml for offline verification.")
     return install, scripts
 
 
@@ -239,8 +253,24 @@ else process.exitCode = 1;
 """
 
 
+def static_script():
+    # The runner is installed alongside this module, outside the repository.
+    return Path(__file__).with_name("static_check.mjs").read_text(encoding="utf-8")
+
+
+def static_result(files, output):
+    if not re.fullmatch(rb"[1-9]\d{0,7}\n", output):
+        raise f.Problem("Static website checks returned inconsistent evidence.")
+    steps = [dict(name=profiles.LABELS[key], status="passed") for key in profiles.STATIC_STEPS]
+    return dict(passed=True, count=int(output), revision=f.digest(files), steps=steps, skipped=[],
+                log=f"{int(output)} static website checks passed offline.")
+
+
 def check(p, files):
     install, scripts = validate(p, files)
+    if p["repository"].get("slug","").casefold() == profiles.HOKM_SLUG.casefold():
+        from hokm_runner import verify
+        return verify(files, p["repository"]["check_profile"])
     voice = p["repository"]["profile"] == "voiceos"
     postgres = voice and p["repository"].get("postgres", True)
     steps, skipped = [], []
@@ -264,6 +294,9 @@ def check(p, files):
 
         if not run("Node.js 24", ["--version"]).startswith(b"v24."):
             raise f.Problem("The isolated runner requires Node.js 24.")
+        if p["repository"]["profile"] == "static":
+            (base / "runner.mjs").write_text(static_script(), encoding="utf-8")
+            return static_result(files, _run(base, "Static website checks", ["/runner.mjs"]))
         if install:
             cache = TOOLS / "pnpm-cache"
             if not (cache / "lockfile-verified.jsonl").is_file():
@@ -275,9 +308,12 @@ def check(p, files):
             run("Frozen offline install", ["/pnpm/bin/pnpm.mjs", "install", "--frozen-lockfile", "--offline",
                 "--ignore-scripts", "--ignore-pnpmfile", "--package-import-method=copy",
                 "--store-dir=/store", "--cache-dir=/cache", "--fetch-retries=0"], install=True)
-        if voice:
+        required = p["repository"].get("check_profile", {}).get("required", [])
+        if voice or "typecheck" in required:
             run("typecheck", ["node_modules/typescript/bin/tsc", "--noEmit"])
+        if voice or "lint" in required:
             run("lint", ["node_modules/eslint/bin/eslint.js", "."])
+        if voice:
             run("prompts:check", ["--import", "tsx", "scripts/prompts.ts", "check"])
             browser = sorted(n for n in files if re.fullmatch(r"public/(workshop/)?[^/]+\.js", n))
             if not browser:
@@ -304,8 +340,9 @@ def check(p, files):
                 raise f.Problem(f"Vitest skipped {pending} tests in a required suite.")
             if voice and not postgres:
                 skipped.append(f"PostgreSQL integration disabled. Vitest skipped {pending} tests.")
-        if voice:
+        if voice or "build" in required:
             run("build", ["node_modules/typescript/bin/tsc", "-p", "tsconfig.build.json"])
+        if voice:
             skipped.append("Browser end-to-end tests and container checks remain with GitHub Actions.")
 
     log = "\n".join(f"PASS  {s['name']}" for s in steps) + f"\n{count} tests passed"

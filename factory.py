@@ -299,8 +299,14 @@ def submit(key, note):
     return record(p, "review", "Ready for human review")
 
 
+def require_checks(p):
+    if p.get("repository", {}).get("profile") == "unconfigured":
+        raise Problem("This repository needs a supported offline check setup before it can run tasks.")
+
+
 def revise(key, note):
     p = load(key)
+    require_checks(p)
     pr = p.get("pull_request") or {}
     if p["template"] == "repository" and (
             p["stage"] == "completed" or pr.get("state") in ("closed", "merged", "diverged")
