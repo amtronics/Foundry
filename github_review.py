@@ -39,7 +39,7 @@ def _checked(key, run):
     return p, current["version"]
 
 
-def _send(p, files, entries, tree, guard, *, existing_only=False):
+def _send(p, files, entries, tree, guard, *, existing_only=False, transport=None):
     r, ticket = p["repository"], p["pull_request"]
     slug, branch, base, pin = r["slug"], r["branch"], r["base"], r["commit"]
     if branch == base or not re.fullmatch(r"codex/[a-z0-9][a-z0-9-]*", branch):
@@ -48,8 +48,10 @@ def _send(p, files, entries, tree, guard, *, existing_only=False):
     if number and (type(number) is not int or number < 1 or not head):
         raise f.Problem("Invalid saved pull request.")
 
+    send = transport or handoff._github
+
     def api(path, payload=None):
-        return handoff._github(slug, path, payload)
+        return send(slug, path, payload)
 
     def base_guard():
         if api("git/ref/heads/" + base)["object"]["sha"] != pin:
@@ -92,14 +94,14 @@ def _send(p, files, entries, tree, guard, *, existing_only=False):
     title = f"Review {p['id']} {r['mode']} changes ({len(entries)} files)"
     if not tip:
         guard()
-        tip = handoff.upload_commit(slug, pin, head or pin, title, tree, files, entries)
+        tip = handoff.upload_commit(slug, pin, head or pin, title, tree, files, entries, transport=send)
         base_guard()
         guard()
         if head:
             if api("git/ref/heads/" + branch)["object"]["sha"] != head:
                 raise f.Problem("Head moved. Refusing to overwrite another contributor.")
             same_pr(api(f"pulls/{number}"), updating=True)
-            handoff._github(slug, "git/refs/heads/" + branch, dict(sha=tip, force=False), method="PATCH")
+            send(slug, "git/refs/heads/" + branch, dict(sha=tip, force=False), method="PATCH")
         else:
             api("git/refs", dict(ref="refs/heads/" + branch, sha=tip))
     if not pr:
@@ -118,13 +120,14 @@ def _send(p, files, entries, tree, guard, *, existing_only=False):
     same_pr(confirmed)
     url = f"https://github.com/{slug}/pull/{num}"
     if (confirmed["number"] != num or confirmed["html_url"] != url or confirmed["head"]["sha"] != tip
+            or (transport and confirmed.get("draft") is not True)
             or api("git/commits/" + tip)["tree"]["sha"] != tree):
         raise f.Problem("GitHub draft does not match the verified tree.")
     return dict(state="open", revision=ticket["revision"], run=ticket["run"], branch=branch,
                 number=num, url=url, head=tip, tree=tree, draft=confirmed["draft"])
 
 
-def sync(key, run_id, *, existing_only=False):
+def sync(key, run_id, *, existing_only=False, transport=None):
     """Reconcile remote state after interruptions. Never rerun the build or hold the queue lock over HTTP."""
     with f.locked():
         p, version = _checked(key, run_id)
@@ -149,7 +152,10 @@ def sync(key, run_id, *, existing_only=False):
                 raise f.Problem("Local project changed while preparing the draft.")
 
     try:
-        info = _send(p, files, entries, tree, guard, existing_only=existing_only)
+        if p["repository"].get("profile") == "foundry":
+            import foundry_source
+            foundry_source.public_changes(p, files, entries)
+        info = _send(p, files, entries, tree, guard, existing_only=existing_only, transport=transport)
     except (f.Problem, OSError, KeyError, TypeError, ValueError) as exc:
         reason = str(exc) if isinstance(exc, f.Problem) else "Unexpected response while verifying the GitHub draft."
         if not existing_only:

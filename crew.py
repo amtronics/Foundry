@@ -101,6 +101,17 @@ def split_tasks(run, changes):
                                         if writer(t) in ("build", "tests", "frontend", "database")]
 
 
+class PlanError(f.Problem):
+    """Planner feedback using fixed messages, never raw model output or paths."""
+
+
+def _plan_field(value, label):
+    try:
+        return f.clean(value, label)
+    except f.Problem as error:
+        raise PlanError(str(error)) from None
+
+
 def plan_contract(project, text):
     """Consume the architect's optional structured contract as data, never scheduler settings."""
     run = project["run"]
@@ -108,36 +119,36 @@ def plan_contract(project, text):
         plan = json.loads(text)
     except (ValueError, RecursionError):
         if text.startswith("{") and '"changes"' in text:
-            raise f.Problem("Invalid change plan JSON. Return a contract and an array of changes.")
+            raise PlanError("Invalid change plan JSON. Return a contract and an array of changes.")
         return text
     if not isinstance(plan, dict) or "changes" not in plan:
         return text
-    contract = f.clean(plan.get("contract"), "contract")
+    contract = _plan_field(plan.get("contract"), "contract")
     specs = plan["changes"]
     if not isinstance(specs, list) or not specs:
-        raise f.Problem("Provide an array of changes for the contract.")
+        raise PlanError("Provide a non-empty array of changes for the contract.")
     changes = []
     for spec in specs:
         if isinstance(spec, str):
             spec = {"summary": spec}
         if not isinstance(spec, dict) or spec.keys() - {"summary", "paths"}:
-            raise f.Problem("Each change needs a summary and optional implementation paths.")
-        change = {"summary": f.clean(spec.get("summary"), "change summary")}
+            raise PlanError("Each change needs a summary and optional implementation paths.")
+        change = {"summary": _plan_field(spec.get("summary"), "change summary")}
         if "paths" in spec:
             paths = spec["paths"]
             if not isinstance(paths, list) or not paths:
-                raise f.Problem("Use a non-empty array of exact implementation paths.")
+                raise PlanError("Omit paths or use a non-empty array of exact implementation paths.")
             for path in paths:
                 if (not isinstance(path, str) or not path or len(path) > 512 or "\\" in path
                         or any(not part or part.startswith(".") for part in path.split("/"))
                         or any(ord(c) < 32 or c in "*?[]:" for c in path)
                         or not owned(project, {"id": "build"}, path)):
-                    raise f.Problem("Invalid change path. Leave tests and specialist paths to their owners.")
+                    raise PlanError("Invalid change path. Omit paths for tests, protected files and specialist work.")
             change["paths"] = sorted(set(paths))
         changes.append(change)
     declared = [t["change"]["summary"] for t in run["tasks"] if t.get("change")]
     if declared and declared != [item["summary"] for item in changes]:
-        raise f.Problem("Keep all requested change summaries in their original order.")
+        raise PlanError("Keep all requested change summaries verbatim in their original order.")
     if len(changes) > 1:
         split_tasks(run, changes)
     return contract
@@ -156,6 +167,8 @@ def check_change_budget(run):
 
 
 def make_run(options, project=None):
+    if project:
+        f.require_checks(project)
     tasks = []
     graph = list(GRAPH)
     if project and project.get("repository", {}).get("split"):
@@ -212,6 +225,8 @@ def schedule(run):
         if complete.issuperset(task["needs"]):
             if task["attempts"] >= limits["attempts"]:
                 reason = f"{task['title']} reached its attempt limit. Increase attempts to retry."
+                if task["id"] == "plan" and task["note"].startswith("Plan rejected. "):
+                    reason += " " + task["note"]
             elif run["used"] >= limits["budget"]:
                 reason = "Run budget exhausted. Increase the budget to retry."
             else:
@@ -255,6 +270,8 @@ def require_run(project):
 def archive(project):
     run = project.get("run")
     if run:
+        import project_tasks
+        project_tasks.archive(project)
         for task in run["tasks"]:
             if task["state"] != "done":
                 clear_claim(task, "waiting")
@@ -284,7 +301,11 @@ def control(project, action, changes=None):
     if action == "init":
         if project.get("run") or f.status(project)["stage"] in ("review", "released", "completed"):
             raise f.Problem("This project already has a run or review. Request changes for a new run.")
+        import project_tasks
+        entry = project_tasks.pending_build(project)
         project.update(run=make_run(settings(changes), project), check=None, review="", plan="")
+        if entry:
+            project["run"]["build"] = {k:entry[k] for k in ("id","title","brief","mode","created")}
         project.pop("queued_feedback_start", None)
         return save(project, "Orchestration initialized")
     run = require_run(project)
@@ -419,17 +440,25 @@ def assignment(project, task):
         "handoffs": {t["id"]: t["note"] for t in run["tasks"] if t["id"] != "plan" and t["note"]},
         "test_output": (project["check"] or {}).get("log", "")[-3000:],
     }
+    if run.get("request"):
+        request = run["request"]
+        context.update(brief=request["brief"], title=request["title"], mode=request["mode"],
+                       feedback=[], scope="Only the current request. Do not repeat prior work.")
     if task["id"] == "plan":
         context["requested_changes"] = [t["change"]["summary"] for t in run["tasks"] if t.get("change")]
+        if task["note"].startswith("Plan rejected. "):
+            context["previous_plan_error"] = task["note"]
         role = dict(role, responsibility=role["responsibility"] +
-                    ' For multiple distinct changes, return only JSON {"contract":"shared plan",'
-                    '"changes":[{"summary":"one change","paths":["exact/file"]}]}. '
-                    'Keep requested_changes verbatim in order when provided. Otherwise identify '
-                    'each distinct change in the latest request. Paths are optional, relative and '
-                    'limited to implementation files. Omit paths for QA or specialist work.')
+                    ' For a single feature, use a plain-text plan covering implementation and QA. '
+                    'For multiple independent implementation changes, the plan is an object with '
+                    'a contract string and a changes array. Keep requested_changes verbatim in order '
+                    'when provided. Each change has a summary and optional exact implementation paths. '
+                    'Include test coverage, verification and reviews in the contract, not as additional '
+                    'implementation assignments. Omit paths for tests and specialist work. '
+                    'Correct any previous_plan_error before submitting.')
     if task.get("change"):
         context["assigned_change"] = dict(id=task["id"], **task["change"])
-    if project.get("history"):
+    if project.get("history") and not run.get("request"):
         prior = project["history"][-1]
         context["last_run"] = {t["id"]: t["note"] for t in prior["tasks"] if t["note"]}
     if project["template"] == "repository":

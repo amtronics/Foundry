@@ -10,6 +10,9 @@ from urllib.parse import unquote, urlsplit
 import factory as f
 import crew
 import cloud_queue
+import voiceos
+import project_tasks
+import project_imports
 
 TOKEN = secrets.token_urlsafe(32)
 UI = {"index.html", "style.css", "app.js", "factory.svg", "logo.svg"}
@@ -48,9 +51,17 @@ class Handler(BaseHTTPRequestHandler):
                     projects = f.listing()
                     for p in projects:
                         p["prompt"] = f.prompt(p["id"])
-                    self.reply(dict(projects=projects, token=TOKEN, root=str(f.ROOT),
-                                    roles=crew.ROLES, defaults=crew.DEFAULTS, cloud=cloud_queue.read()))
+                        p["tasks"] = project_tasks.board(p)
+                        p.pop("requests", None)
+                        p.pop("task_history", None)
+                    self.reply(dict(projects=projects, imports=project_imports.rows(), token=TOKEN, root=str(f.ROOT),
+                                    roles=crew.ROLES, defaults=crew.DEFAULTS, cloud=cloud_queue.read(),
+                                    worker=voiceos.worker_status(),
+                                    voiceos=voiceos.workspace()))
                     return
+                if path.startswith("api/task-diff/"):
+                    key, task_id = path[len("api/task-diff/"):].split("/", 1)
+                    return self.reply(project_tasks.saved_diff(f.load(key), task_id))
                 if path.startswith("api/diff/"):
                     import repo_handoff
                     p = f.load(path[len("api/diff/"):])
@@ -116,6 +127,16 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(body, dict):
                 raise f.Problem("Invalid request.")
             with f.locked():
+                if self.path == "/api/import":
+                    return self.reply(project_imports.enqueue(body))
+                if self.path == "/api/import/dismiss":
+                    return self.reply(project_imports.dismiss(body))
+                if self.path in ("/api/tasks/new", "/api/tasks/cancel"):
+                    return self.reply(project_tasks.change(body, cancel=self.path.endswith("/cancel")))
+                if self.path == "/api/voiceos/new":
+                    return self.reply(voiceos.create(body))
+                if self.path == "/api/voiceos/cancel":
+                    return self.reply(voiceos.cancel(body))
                 if self.path == "/api/new":
                     p = f.create(body["name"], body["template"], body["brief"])
                 elif self.path == "/api/run":

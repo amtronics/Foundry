@@ -3,24 +3,27 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Foundry · Software factory</title>
+  <meta name="theme-color" content="#202226">
+  <title>Foundry · Workspace</title>
   <link rel="icon" href="/logo.svg">
   <link rel="stylesheet" href="/style.css">
   <script defer src="/app.js"></script>
 </head>
 <body>
+  <a id="skip-main" href="#main">Skip to content</a>
   <div class="shell">
     <aside id="side">
-      <a class="brand" href="#overview"><img alt="" src="/logo.svg">Foundry</a>
+      <a class="brand" href="#overview"><img alt="" src="/logo.svg" width="32" height="32">Foundry</a>
       <nav aria-label="Main" id="navigation"></nav>
       <div class="connection"><span class="led"></span><div><b id="online">Connecting</b><small id="folder"></small></div></div>
     </aside>
-    <button id="scrim" aria-label="Hide menu"></button>
+    <button id="scrim" aria-label="Hide menu" tabindex="-1"></button>
     <section id="workspace">
       <header class="bar">
-        <button class="icon" id="menu" aria-label="Toggle navigation" aria-controls="side"></button>
-        <div class="crumb"><span>Workspace</span><i>/</i><b id="page">Overview</b></div>
-        <button id="search"></button>
+        <button class="icon" id="menu" aria-label="Toggle navigation" aria-controls="side" aria-expanded="false"></button>
+        <a class="compact-brand" href="#overview" aria-label="Foundry overview"><img alt="" src="/logo.svg" width="25" height="25">Foundry</a>
+        <div class="crumb"><span>Workspace</span><i aria-hidden="true">/</i><b id="page">Overview</b></div>
+        <button id="search" aria-label="Search projects and tasks" aria-haspopup="dialog" aria-keyshortcuts="/ Control+k Meta+k"></button>
         <a id="help" class="icon" aria-label="Factory guide" href="#guide"></a>
       </header>
       <section class="reconnect" role="status" hidden>
@@ -28,7 +31,7 @@
         <a href="/" target="_blank" rel="noopener noreferrer" hidden>Open workspace</a>
         <button type="button" data-reconnect>Retry now</button>
       </section>
-      <main id="main" tabindex="-1"><p>Loading workspace…</p></main>
+      <main id="main" tabindex="-1"><p role="status">Loading workspace…</p><noscript>Enable JavaScript to open your workspace.</noscript></main>
     </section>
   </div>
   <dialog id="dialog" aria-labelledby="dialogTitle"></dialog>

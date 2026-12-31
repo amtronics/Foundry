@@ -17,7 +17,7 @@ PLAN = "Double an integer and test that doubling three gives six."
 class CrewCLITests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory(dir=ROOT)))
-        for name in ("factory.py", "crew.py", "roles.json"):
+        for name in ("factory.py", "crew.py", "project_tasks.py", "roles.json"):
             shutil.copyfile(ROOT / name, self.root / name)
         shutil.copytree(ROOT / "templates", self.root / "templates")
         self.command("factory.py", "new", "Demo", "--template", "python", "--brief", PLAN)

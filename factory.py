@@ -299,9 +299,19 @@ def submit(key, note):
     return record(p, "review", "Ready for human review")
 
 
+def require_checks(p):
+    if p.get("repository", {}).get("profile") == "unconfigured":
+        raise Problem("This repository needs a supported offline check setup before it can run tasks.")
+
+
 def revise(key, note):
     p = load(key)
+    require_checks(p)
     pr = p.get("pull_request") or {}
+    if p.get("repository", {}).get("by_commit") and not (
+            p.get("run") and (pr.get("state") == "open" and pr.get("draft") or
+                              pr.get("state") == "blocked" or p["run"]["state"] == "blocked")):
+        raise Problem("Use New task to start from GitHub main. Request changes only on an existing draft.")
     if p["template"] == "repository" and (
             p["stage"] == "completed" or pr.get("state") in ("closed", "merged", "diverged")
             or pr.get("state") == "open" and pr.get("draft") is not True):

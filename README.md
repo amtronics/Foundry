@@ -1,12 +1,27 @@
 # Foundry
 
-Foundry runs a small software factory in a Codex workspace. Codex plans, writes and reviews the software in your active conversation. A Python CLI and a private dashboard keep the briefs, source, checks, change requests and release ZIPs together. There is no extra model API, orchestration provider, account or background worker to set up.
+Foundry coordinates development tasks with a private dashboard, a Python CLI and an isolated background worker. Each project has its own queue, progress, check results and history. The hosted service can import GitHub repositories and prepare draft pull requests. Local templates also support reviewed source ZIPs.
+
+## Updating Foundry
+
+The canonical source for the dashboard, app and worker is [amtronics/Foundry on main](https://github.com/amtronics/Foundry/tree/main). The [Foundry project](https://foundry.amintronics.uk/#project/foundry-dashboard) keeps its original dashboard task history.
+
+1. Open that project and select **New task**. Use **Maintain** or **Extend** for code changes. **Verify only** runs checks without publishing a PR.
+2. The worker checks GitHub main and creates an isolated worktree for each new change. Prior revisions and worktrees stay available for review. If the base moves while a proposal is under review, the worker stops publication so the work can be checked again on the new base.
+3. After checks and reviews pass, use **Review on GitHub** to inspect the draft. **Request changes** updates an open draft. A new task starts from main and does not assume that other drafts have merged.
+4. Merge only after review. Deployment is a separate owner action. Deploy from the selected merged commit and keep a rollback copy of the previous source. Never copy the running projects, queue, sessions, credentials, private source or host configuration into Git.
+
+The [worker guide](worker/README.md) describes the two execution environments, source layout and checks.
 
 ## Working with an existing GitHub repository
 
-Choose **Extend** for a feature or **Maintain** for a fix, test or refactoring task. **Create** still starts a template. The repository form prepares a command for Codex to inspect. Only an explicit registration in the cloud workspace can create worktrees. Use one project ID per independently reviewable branch. A brief can list several changes for one integrated review.
+On the hosted dashboard, select **New project → GitHub**, paste a link such as `https://github.com/owner/project`, then select **Add project**. Private repositories work when the worker’s connected GitHub account can read them. Use the ordinary repository link without credentials, a branch path or query parameters.
 
-Use **Review on GitHub** for the current diff. For a new task, describe the acceptance criteria and ask Codex to add a separate project on the current main branch. On a registered branch use **Request changes** to keep the existing edits and provide new instructions for the next pass.
+The worker pins the tip of the default branch, creates a dedicated worktree and selects checks automatically. Supported projects get an initial verification in their task queue. Repositories without a compatible offline runner open for source browsing and show what needs setup. You can close the dialog and follow progress or retry under **Projects**. Pasting the same link reopens the existing project and preserves its revision and history.
+
+Choose **Extend** for a feature or **Maintain** for a fix, test or refactoring task. To create a new app from a template, use **New project → Template**. For manual registration in a local workspace, use the CLI below.
+
+Use **Review on GitHub** for the current diff. Choose **New task** to start a fresh worktree, or **Request changes** to keep existing edits on the current draft. Other registered repositories stay pinned to their imported revision unless explicitly refreshed.
 
 ```sh
 python3 -B factory.py show example
@@ -17,7 +32,7 @@ python3 -B repository.py check example
 The last command runs a fresh isolated check without advancing the graph. For a new project the command looks like this.
 
 ```sh
-python3 -B repository.py add 'Example service' --id example --repo OWNER/REPO --mode extend --profile node --split --hold --brief 'Describe the feature, its limits and the evidence required.'
+python3 -B repository.py add 'Example service' --id example --repo OWNER/REPO --mode extend --hold --split --brief 'Describe the feature, its limits and the evidence required.'
 ```
 
 - The registrar accepts a GitHub slug and a simple base branch (default `main`). It clones a primary checkout inside the project, verifies a dedicated `codex/` worktree against the remote-tracking commit, and pins that commit. No credentials are saved by Foundry. Git must already have noninteractive HTTPS read access. A later change upstream never silently replaces local work. Use a fresh project to start from a newer base. Failed setups preserve their files for inspection.
@@ -79,9 +94,17 @@ python3 -B factory.py serve
 
 For local use open [the dashboard](http://127.0.0.1:3000/). On a Codex Cloud computer, use the authenticated preview link for the environment. The app reads project files from disk, so you can close it between builds. Keep this folder or a backup when you move workspaces.
 
+### Sign in to the hosted dashboard
+
+Open [Password settings](https://foundry.amintronics.uk/account/password) or choose **Account → Password** in the hosted dashboard. Verify your GitHub account, enter the same password twice and choose **Save password**. Use 15–128 characters. Letters and numbers are enough. You can use a few unrelated words. Other sessions are signed out when you save or remove the password.
+
+Next time you open [Foundry](https://foundry.amintronics.uk/), enter just the password. You can still use **Sign in with GitHub**. If you forget the password, choose **Reset password with GitHub**. To return to GitHub-only access, open **Password**, expand **Remove password** and confirm.
+
+Only the configured GitHub owner can manage password access. GitHub verification lasts ten minutes for these settings. After five unsuccessful password attempts, password sign-in pauses temporarily. GitHub stays available. The gateway keeps a salted scrypt verifier and throttling state in the existing private session database outside the workspace.
+
 ### Recovering dashboard access
 
-Cloud controls owner sign-in. Foundry keeps a separate anti-forgery token in memory. After a server restart, a rejected stale token triggers one workspace refresh and one retry with the original version. The dashboard never replays an ambiguous write after losing a connection. Check the project before submitting again if a save was unconfirmed.
+The Codex Cloud preview uses its own sign-in. Foundry keeps a separate anti-forgery token in memory. After a server restart, a rejected stale token triggers one workspace refresh and one retry with the original version. The dashboard never replays an ambiguous write after losing a connection. Check the project before submitting again if a save was unconfirmed.
 
 For an expired preview login, use **Open workspace** in the recovery banner. Sign in in the new tab and return to your original tab to keep an unsaved form. The dashboard checks again on focus and reconnects after interruptions. Closing or reloading the original tab discards unsaved input. No credentials or form data are written to browser storage. Keep access restricted to your authenticated preview or a trusted loopback connection.
 
@@ -116,7 +139,8 @@ The engine preserves the order and text of any explicit list. Exact relative pat
 The Codex coordinator launches a fresh native worker with each job’s `agent` name. The scheduler checks the lease and the submitted agent name for every change job and records the handoff. Names identify assignments. Only the coordinator can observe the native worker and inspect the actual result. Retries receive fresh names, leases and staging directories.
 
 - **Workers.** The [role registry](roles.json) defines seven AI roles and a local test runner. Each task records its role, owner, dependencies, attempts and handoff. The owner identifies a particular attempt. On a new chat, Codex reconstructs the context from the project and prior handoffs. A claimed task is a reservation with an expiry time. The dashboard cannot observe a live model process.
-- **Execution.** A Codex conversation coordinates the workers. Closing the chat or shutting down the environment leaves state on disk. Foundry itself does not host a background model service. A scheduled Codex conversation needs access to the same files and native subagents. You can also paste the project prompt into a Codex session attached to those files to continue. No external API key is required.
+- **Hosted execution.** The background worker picks up queued tasks independently of your browser or chat. It coordinates isolated assignments using the connected plan. The dashboard shows the worker status and saves task history. If access or usage limits interrupt work, check the worker status before retrying.
+- **Local execution.** A Codex conversation with access to the workspace can coordinate native subagents. Closing the conversation leaves progress on disk. Use the project prompt to continue from the same files in a later session.
 - **Isolation.** Implementation and QA work in separate copies under `projects/ID/.work/`. Each result can change only its own files. The scheduler rejects conflicting source edits and expired, replayed or revoked claims. Scratch copies are local and excluded from release ZIPs. Access controls are cooperative in this trusted workspace.
 - **Recovery.** Failed tests or rejected reviews return the work to implementation and QA. A worker failure retries that role on the next dispatch. **Pause** revokes active claims. **Resume** keeps completed work. These actions change what the scheduler accepts, and cannot terminate a running Codex process. If an old session lost its lease, wait for expiry or use pause and resume to reclaim its work. Reclaiming spends a new attempt.
 - **Limits.** Defaults allow two concurrent assignments per run, twenty minutes per claim, three attempts per task and fourteen attempts in total including test runs. Each required review counts as an attempt. Expired or paused claims still count. The default minimum is one passing test, and security review is on. Customize the limits at setup or on resume. Security review is fixed when a run starts. Budget exhaustion stops the run until you authorize **Retry run** with sufficient limits. These budgets measure tasks, not money or tokens.
@@ -178,13 +202,13 @@ To register an existing local product, put a copy in a new `projects/ID/app/` di
 
 ## Trust and scope
 
-Use a single trusted workspace. Keep the dashboard on loopback or behind the owner's authenticated Codex preview. It has no built-in user authentication. The browser cannot run arbitrary shell commands or initiate AI usage. The legacy template runner runs tests with your operating-system permissions. A temporary copy does not isolate hostile code. Inspect unfamiliar code before verification and keep secrets out of projects, test output and logs. People with workspace write access can change metadata. The approval process is a workflow safeguard, not an access-control system.
+Use a single trusted workspace. Keep the local dashboard on loopback or behind the owner's authenticated preview. Only the hosted HTTPS gateway provides the GitHub and password controls. The browser cannot run arbitrary shell commands or initiate AI usage. The legacy template runner runs tests with your operating-system permissions. A temporary copy does not isolate hostile code. Inspect unfamiliar code before verification and keep secrets out of projects, test output and logs. People with workspace write access can change metadata. The approval process is a workflow safeguard, not an access-control system.
 
 The templates cover offline browser apps and standard-library Python tools. Hosted backends, deployment, production monitoring and usage billing are outside this version.
 
-## Cloud queue
+## Optional Codex Cloud queue
 
-The separate Codex schedule must target the same durable workspace. A copy of the source ZIP has no schedule of its own. The web preview is optional. Scheduling and task execution are independent of the dashboard server.
+The hosted dashboard already uses the [background worker](worker/README.md). For a separate Codex Cloud installation, point its scheduler at the same durable workspace as its dashboard. A source ZIP does not include a schedule. The web preview is optional.
 
 Use `python3 -B cloud_queue.py status` from this folder to read the last check time, current reservation and up to 50 recent outcomes. These are local receipts, separate from Codex’s scheduled run history. An empty receipt list alone does not confirm an idle or successful run.
 

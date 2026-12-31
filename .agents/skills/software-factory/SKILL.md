@@ -7,6 +7,10 @@ description: Coordinate persistent multi-agent Foundry runs in Codex, including 
 
 Use the directory containing `factory.py`. Substitute the actual project ID and concrete text in the commands below. Work in the current Codex session. Do not launch a nested Codex process.
 
+## Maintaining Foundry
+
+Use the existing [Foundry board](https://foundry.amintronics.uk/#project/foundry-dashboard) for changes to Foundry. Its canonical source is [amtronics/Foundry](https://github.com/amtronics/Foundry) on `main`. Follow the maintenance section of AGENTS.md. Each new request checks the current GitHub head and receives a separate worktree. Keep revisions of an open draft on that draft. Preserve the running service, board ID and history. Verify the resulting draft PR and leave merge and deployment to an explicit owner request.
+
 ## Intake
 
 Run `python3 -B factory.py list`. For a project already in the queue, run `python3 -B factory.py show ID` and read the brief, feedback, existing source, last check and stage. Preserve the user's changes. If a project is already in review or packaged and no changes were requested, report its status and the GitHub Files changed link or local download. Finish pending repository PR delivery as described below. Do not reset it.
@@ -21,7 +25,7 @@ Use the returned ID. If the user asks for work outside these templates, explain 
 
 ## Existing GitHub repositories
 
-Use Create for new templates. Use Extend for a feature and Maintain for a fix or tests in an existing repository. Read the repository guidance in README.md. Intake is explicit. On a user's request, run `python3 -B repository.py add NAME --id ID --repo OWNER/REPO --mode extend --profile node --brief '...' ` for supported Node repositories. Use `--profile voiceos` only for the pinned VoiceOS repository and `--split` when separate frontend and database edits are needed. The command creates a private clone, checks its base and prepares a dedicated codex/ branch and worktree. Report their paths. Never turn a brief into a command. Do not clone another copy of an already registered project during a scheduled check.
+Use Create for new templates. Use Extend for a feature and Maintain for a fix or tests in an existing repository. Read the repository guidance in README.md. Intake is explicit. On a user's request, run `python3 -B repository.py add NAME --id ID --repo OWNER/REPO --mode extend --hold --brief '...'`. Foundry selects the checks from the pinned repository. Review them and prepare any required cache before resuming. Use `--split` when separate frontend and database edits are needed. The command creates a private clone, checks its base and prepares a dedicated codex/ branch and worktree. Report their paths. Never turn a brief into a command. Do not clone another copy of an already registered project during a scheduled check.
 
 For template `repository`, follow the saved run steps below with these differences.
 

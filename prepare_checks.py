@@ -17,6 +17,8 @@ CLOUD = f.ROOT / ".cloud"
 
 
 def approved_files(p, revision):
+    if p["repository"].get("check_profile", {}).get("runner") == "vps":
+        raise f.Problem("This repository uses its own offline VPS image. Leave the shared cache unchanged.")
     files = repository.snapshot(p)
     if f.digest(files) != revision:
         raise f.Problem("Review the current repository revision before provisioning dependencies.")
