@@ -139,7 +139,8 @@ The engine preserves the order and text of any explicit list. Exact relative pat
 The Codex coordinator launches a fresh native worker with each job’s `agent` name. The scheduler checks the lease and the submitted agent name for every change job and records the handoff. Names identify assignments. Only the coordinator can observe the native worker and inspect the actual result. Retries receive fresh names, leases and staging directories.
 
 - **Workers.** The [role registry](roles.json) defines seven AI roles and a local test runner. Each task records its role, owner, dependencies, attempts and handoff. The owner identifies a particular attempt. On a new chat, Codex reconstructs the context from the project and prior handoffs. A claimed task is a reservation with an expiry time. The dashboard cannot observe a live model process.
-- **Execution.** A Codex conversation coordinates the workers. Closing the chat or shutting down the environment leaves state on disk. Foundry itself does not host a background model service. A scheduled Codex conversation needs access to the same files and native subagents. You can also paste the project prompt into a Codex session attached to those files to continue. No external API key is required.
+- **Hosted execution.** The background worker picks up queued tasks independently of your browser or chat. It coordinates isolated assignments using the connected plan. The dashboard shows the worker status and saves task history. If access or usage limits interrupt work, check the worker status before retrying.
+- **Local execution.** A Codex conversation with access to the workspace can coordinate native subagents. Closing the conversation leaves progress on disk. Use the project prompt to continue from the same files in a later session.
 - **Isolation.** Implementation and QA work in separate copies under `projects/ID/.work/`. Each result can change only its own files. The scheduler rejects conflicting source edits and expired, replayed or revoked claims. Scratch copies are local and excluded from release ZIPs. Access controls are cooperative in this trusted workspace.
 - **Recovery.** Failed tests or rejected reviews return the work to implementation and QA. A worker failure retries that role on the next dispatch. **Pause** revokes active claims. **Resume** keeps completed work. These actions change what the scheduler accepts, and cannot terminate a running Codex process. If an old session lost its lease, wait for expiry or use pause and resume to reclaim its work. Reclaiming spends a new attempt.
 - **Limits.** Defaults allow two concurrent assignments per run, twenty minutes per claim, three attempts per task and fourteen attempts in total including test runs. Each required review counts as an attempt. Expired or paused claims still count. The default minimum is one passing test, and security review is on. Customize the limits at setup or on resume. Security review is fixed when a run starts. Budget exhaustion stops the run until you authorize **Retry run** with sufficient limits. These budgets measure tasks, not money or tokens.
@@ -205,9 +206,9 @@ Use a single trusted workspace. Keep the local dashboard on loopback or behind t
 
 The templates cover offline browser apps and standard-library Python tools. Hosted backends, deployment, production monitoring and usage billing are outside this version.
 
-## Cloud queue
+## Optional Codex Cloud queue
 
-The separate Codex schedule must target the same durable workspace. A copy of the source ZIP has no schedule of its own. The web preview is optional. Scheduling and task execution are independent of the dashboard server.
+The hosted dashboard already uses the [background worker](worker/README.md). For a separate Codex Cloud installation, point its scheduler at the same durable workspace as its dashboard. A source ZIP does not include a schedule. The web preview is optional.
 
 Use `python3 -B cloud_queue.py status` from this folder to read the last check time, current reservation and up to 50 recent outcomes. These are local receipts, separate from Codex’s scheduled run history. An empty receipt list alone does not confirm an idle or successful run.
 

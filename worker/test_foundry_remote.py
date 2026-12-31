@@ -79,6 +79,8 @@ class BoardTests(unittest.TestCase):
                         base=dict(ref="main",sha=self.pin,repo=dict(full_name=slug)))
         if path=="git/ref/heads/main":
             return fixture.ref(dict(commit=self.pin))
+        if path=="git/ref/heads/"+self.branch:
+            return dict(object=dict(sha=self.tip))
         if path.startswith("git/commits/"):
             return self.commits[path.split("/")[-1]]
         if path.startswith("pulls?"):
@@ -91,11 +93,18 @@ class BoardTests(unittest.TestCase):
             self.assertEqual(payload,dict(base_tree=self.base_tree,tree=self.entries))
             return dict(sha=self.tree)
         if path=="git/commits":
-            self.assertEqual(payload["parents"],[self.pin])
+            parent=self.tip or self.pin
+            self.assertEqual(payload["parents"],[parent])
             self.assertEqual(payload["tree"],self.tree)
-            sha="8"*40
-            self.commits[sha]=dict(tree=dict(sha=self.tree),parents=[dict(sha=self.pin)])
+            sha=("9" if self.tip else "8")*40
+            self.commits[sha]=dict(tree=dict(sha=self.tree),parents=[dict(sha=parent)])
             return dict(sha=sha)
+        if path=="git/refs/heads/"+self.branch:
+            self.assertEqual(method,"PATCH")
+            self.assertIs(payload["force"],False)
+            self.assertEqual(self.commits[payload["sha"]]["parents"],[dict(sha=self.tip)])
+            self.tip=payload["sha"]
+            return {}
         if path=="git/refs":
             self.assertEqual(payload["ref"],"refs/heads/"+self.branch)
             self.tip=payload["sha"]
@@ -114,10 +123,10 @@ class BoardTests(unittest.TestCase):
         self.assertFalse((root/".git").exists())
         if "Act as Developer" in prompt:
             self.assertTrue(writable)
-            (root/"ui/app.js").write_text("navigation change")
+            (root/"ui/app.js").write_text("second change" if self.open else "navigation change")
         elif "Act as QA engineer" in prompt:
             self.assertTrue(writable)
-            (root/"tests/test_navigation.py").write_text("test fixture")
+            (root/"tests/test_navigation.py").write_text("new test fixture" if self.open else "test fixture")
         else:
             self.assertFalse(writable)
         return json.dumps(dict(decision="pass",note="Checked the review fixture."))
@@ -153,6 +162,27 @@ class BoardTests(unittest.TestCase):
         self.assertFalse(source.reconcile(self.api))
         self.assertEqual(self.writes.count("pulls"),1)
         self.assertEqual(self.writes.count("git/refs"),1)
+
+    def test_revision_advances_the_same_draft_without_force_or_a_new_branch(self):
+        self.run_board()
+        self.assertTrue(source.reconcile(self.api))
+        previous=self.tip
+        first=f.load(source.KEY)
+        f.revise(source.KEY,"Revise the navigation on this draft.")
+        for _ in range(18):
+            if not templates_worker.tick(self.ask,lambda:True):
+                break
+        revised=f.load(source.KEY)
+        self.assertEqual(revised["stage"],"review",revised["events"][-1])
+        self.assertEqual(revised["repository"]["workdir"],first["repository"]["workdir"])
+        _,self.entries,self.tree=repo_handoff._prepare(revised,repository.snapshot(revised))
+        self.assertTrue(source.reconcile(self.api))
+        result=f.load(source.KEY)["pull_request"]
+        self.assertEqual((result["state"],result["draft"],result["number"]),("open",True,5))
+        self.assertNotEqual(result["head"],previous)
+        self.assertEqual(self.writes.count("pulls"),1)
+        self.assertEqual(self.writes.count("git/refs"),1)
+        self.assertEqual(self.writes.count("git/refs/heads/"+self.branch),1)
 
     def test_missing_refresh_never_starts_and_changed_main_never_publishes(self):
         fixture.queue()
