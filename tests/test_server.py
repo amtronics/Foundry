@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
+import uuid
 from unittest.mock import patch
 from zipfile import ZipFile
 
@@ -57,6 +58,31 @@ class DashboardTests(unittest.TestCase):
         factory.submit("double", "Checked doubling.")
         project, = self.request("/api/workspace")["projects"]
         return dict(id="double", version=project["version"])
+
+    def test_project_queue_scopes_requests_and_keeps_approval_intact(self):
+        self.prepare_review()
+        before = factory.load("double")
+        task = dict(project="double", title="Read-only test run", brief="Verify it",
+                    mode="verify", request_id=str(uuid.uuid4()))
+        for headers in [{"X-Factory-Token": ""}, {"Sec-Fetch-Site": "cross-site"}]:
+            self.request("/api/tasks/new", task, 403, headers)
+        self.assertNotIn("requests", factory.load("double"))
+        self.request("/api/tasks/new", dict(task, action="claim"), 400)
+        first = self.request("/api/tasks/new", task)
+        self.assertEqual(first, self.request("/api/tasks/new", task))
+        self.request("/api/tasks/new", dict(task, title="Another brief"), 400)
+        self.request("/api/tasks/cancel", dict(project="another", **first), 400)
+        self.request("/api/tasks/cancel", dict(project="double", **first), 403, {"X-Factory-Token": ""})
+        view = self.request("/api/workspace")
+        self.assertIn("status", view["worker"])
+        self.assertNotIn(task["request_id"], json.dumps(view))
+        self.assertNotIn("requests", view["projects"][0])
+        self.assertEqual(self.request("/api/tasks/cancel", dict(project="double", **first)), first)
+        self.request("/api/tasks/cancel", dict(project="double", **first), 400)
+        view = self.request("/api/workspace")["projects"][0]
+        self.assertEqual(next(t for t in view["tasks"] if t["id"] == first["id"])["status"], "cancelled")
+        for field in ("stage", "check", "review", "releases"):
+            self.assertEqual(view[field], before[field])
 
     def test_mutations_require_dashboard_token_and_same_origin_json(self):
         for headers in [{"X-Factory-Token": ""}, {"Sec-Fetch-Site": "cross-site"},

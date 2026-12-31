@@ -111,6 +111,9 @@ def _entries(raw):
 def _snapshot(directory, slug):
     meta = _api(directory, slug, ACCESS)
     canonical, base = meta["full_name"], meta["default_branch"]
+    if slug.casefold() == "amtronics/foundry":
+        import foundry_remote
+        foundry_remote.validate_repo(meta)
     _require(isinstance(canonical, str) and SLUG.fullmatch(canonical)
              and canonical.lower() == slug.lower(), "Repository moved. Paste its current GitHub link.")
     _require(isinstance(base, str) and 0 < len(base) <= 180 and ".." not in base

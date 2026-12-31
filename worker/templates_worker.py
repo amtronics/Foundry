@@ -236,7 +236,7 @@ def _repository_turn(ask, reservation, job):
     return reply
 
 
-def tick(ask, can_start):
+def tick(ask, can_start, *, refresh_foundry=None):
     """Run up to one AI assignment, possibly crossing a local verification gate."""
     if not has_work() or not can_start():
         return False
@@ -246,10 +246,25 @@ def tick(ask, can_start):
         key = _candidate()
         if not key:
             return False
+        first = f.load(key)
+        pending = project_tasks.next_request(first)
+        update = (first.get("repository", {}).get("by_commit") and pending and
+                  pending["status"] == "queued")
+    if update:
+        if not refresh_foundry:
+            raise f.Problem("Foundry tasks require a fresh GitHub main check.")
+        if not refresh_foundry(pending["id"]):
+            return True
+    with f.locked():
+        if _candidate() != key:
+            return True
         project = f.load(key)
         if project["template"] == "repository" and repo_checks.check.__module__ == "repo_checks":
             raise RuntimeError("Repository checks require an isolated test adapter.")
         request = project_tasks.next_request(project)
+        if project.get("repository", {}).get("by_commit") and request and request["status"] == "queued":
+            if not update or request["id"] != pending["id"]:
+                return True  # A cancellation or another operator changed the queue during the fetch.
         action = project_tasks.start(project, request) if request else "run"
         if not action:
             return True

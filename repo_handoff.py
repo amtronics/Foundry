@@ -80,10 +80,10 @@ def _github(slug, resource, payload=None, method=None, *, timeout=60):
         raise f.Problem(f"GitHub {resource} failed. Check gh access and remote state before retrying.") from error
 
 
-def upload_commit(slug, base_sha, parent_sha, title, tree_sha, files, changes):
+def upload_commit(slug, base_sha, parent_sha, title, tree_sha, files, changes, *, transport=None):
     """Upload the exact local tree against the pinned base, including deletions."""
     def api(path, data=None):
-        return _github(slug, path, data)
+        return (transport or _github)(slug, path, data)
 
     parent = api("git/commits/" + base_sha)["tree"]["sha"]
     for change in changes:

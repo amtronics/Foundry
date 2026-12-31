@@ -195,6 +195,9 @@ def repository_test(config,packed):
     files=unpack(packed)
     try:
         install,scripts=repo_checks.validate({'repository':config},files)
+        if config['profile']=='foundry':
+            import foundry_checks
+            return foundry_checks.verify(files,box,PY,NODE)
         if config['slug'].casefold()==profiles.HOKM_SLUG.casefold():
             return hokm_runner.verify(files,config['check_profile'])
         static=config['profile']=='static'
@@ -243,6 +246,9 @@ def suite(key,sha):
     return True,f"{stats['passed']} tests passed, {stats['failed']} failed, {stats['skipped']} skipped. {len(data['steps'])} isolated checks.",steps
 
 def operation(op,a):
+    if op=='foundry_api':
+        import foundry_remote
+        return foundry_remote.request(*a)
     if op=='github_import':
         import github_import
         return github_import.fetch(*a)

@@ -20,6 +20,13 @@ BROWSER_TESTS = (
     "tests/e2e/telegram-windows.test.ts",
 )
 VOICE_SLUG = "amtronics/VoiceOS"
+FOUNDRY_SLUG = "amtronics/Foundry"
+FOUNDRY_INPUTS = frozenset({
+    "factory.py", "crew.py", "gateway.py", "server.py", "ui/app.js", "ui/index.html",
+    "worker/service.py", "worker/coordinator.py", "tests/dashboard.test.cjs",
+    "tests/test_github_review.py", "worker/test_project_tasks.py",
+})
+FOUNDRY_STEPS = ("foundry-core", "foundry-worker", "foundry-ui")
 # The isolated Hokm image uses its own reviewed pnpm store, separate from VoiceOS.
 HOKM_SLUG = "amtronics/Hokm"
 HOKM_INPUTS = {
@@ -47,6 +54,9 @@ LABELS = {
     "prepare": "Prepare offline sandbox", "image": "Container build and smoke test",
     "site-html": "HTML structure", "site-assets": "Local links and assets",
     "site-css": "Stylesheet checks", "site-js": "JavaScript syntax",
+    "foundry-core": "Foundry Python and repository tests",
+    "foundry-worker": "Background worker tests",
+    "foundry-ui": "Dashboard syntax and Node.js tests",
 }
 WINDOWS_STEPS = ("offline", "prepare", "typecheck", "lint", "prompts", "browser", "build",
                  "rollback", "syntax", "database", "integration", "e2e")
@@ -61,6 +71,7 @@ MAX_BYTES = 8 * 1024 * 1024
 
 def _relevant(name):
     return (name.rsplit("/", 1)[-1] in BUILD_INPUTS or WORKFLOW.fullmatch(name) or name in BROWSER_TESTS
+            or name in FOUNDRY_INPUTS
             or name in {"scripts/prompts.ts",
                         "deploy/test-talk.sh", "deploy/configure-talk.py", "deploy/smoke-talk.sh",
                         "deploy/test-deploy.sh", "deploy/deploy.sh", "server/index.ts"}
@@ -185,11 +196,12 @@ def analyse(slug, revision, files, *, windows=False, unit_only=False, locks=None
         pkg = {}
         blocked.append("Invalid package.json or scripts object.")
     scripts = pkg.get("scripts", {})
-    static = (not voice and not hokm and "public/index.html" in inputs
+    foundry = slug.casefold() == FOUNDRY_SLUG.casefold()
+    static = (not voice and not hokm and not foundry and "public/index.html" in inputs
               and not any(n.rsplit("/", 1)[-1] in BUILD_INPUTS for n in inputs))
     if "package.json" in files:
         facts.add("Node.js")
-    elif not static:
+    elif not static and not foundry:
         blocked.append("Expected a root package.json or a standalone static site under public/index.html.")
     deps = set()
     for field in ("dependencies", "devDependencies", "optionalDependencies"):
@@ -261,6 +273,12 @@ def analyse(slug, revision, files, *, windows=False, unit_only=False, locks=None
             if re.search(r"(?m)^[ \t]*-?[ \t]*run:[ \t]*"+re.escape(command)+r"[ \t]*$", ci):
                 evidence = sorted(set(evidence) | {step})
         warnings.append("Browser tests, image publishing and live deployment are separate from these checks.")
+    elif foundry:
+        facts.update(("Python", "Node.js", "Node test runner"))
+        if not FOUNDRY_INPUTS.issubset(files):
+            blocked.append("The Foundry app, worker and test sources must be present in this revision.")
+        required = list(FOUNDRY_STEPS)
+        warnings.append("The worker runs isolated Python and Node.js suites. Browser and nested sandbox checks run separately.")
     elif static:
         required = list(STATIC_STEPS)
         facts.add("HTML")
@@ -293,8 +311,8 @@ def analyse(slug, revision, files, *, windows=False, unit_only=False, locks=None
         warnings.append("Lifecycle hooks are excluded from the sandbox.")
     profile = "voiceos" if voice else ("node" if "package.json" in files else "unsupported")
     return dict(schema=1, repo=slug, revision=revision, fingerprint=digest,
-                profile="static" if static else profile,
-                runner="windows" if windows else ("vps" if hokm or static else "factory"),
+                profile="foundry" if foundry else ("static" if static else profile),
+                runner="windows" if windows else ("vps" if hokm or static or foundry else "factory"),
                 detected=sorted(facts), manager=manager,
                 node=engine, workflows=len(workflows), ci=evidence, required=required, external=external,
                 warnings=warnings, blockers=blocked)

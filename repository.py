@@ -49,14 +49,31 @@ def validate_config(r):
     if (not SLUG.fullmatch(r["slug"]) or len(r["base"]) > 180 or ".." in r["base"]
             or any(not REF.fullmatch(part) or part.endswith((".", ".lock")) for part in r["base"].split("/"))
             or r["mode"] not in ("extend", "maintain")
-            or r["profile"] not in ("node", "voiceos", "static", "unconfigured")):
+            or r["profile"] not in ("node", "voiceos", "static", "foundry", "unconfigured")):
         raise f.Problem("Expected GitHub owner/repo, a simple base branch and supported mode/profile.")
     if r["profile"] == "voiceos" and r["slug"].lower() != "amtronics/voiceos":
         raise f.Problem("VoiceOS profile requires amtronics/VoiceOS.")
     if r["profile"] == "static" and not r.get("check_profile"):
         raise f.Problem("Register static sites with automatic checks.")
+    if r["profile"] == "foundry" and (
+            r["slug"].casefold() != profiles.FOUNDRY_SLUG.casefold() or r["base"] != "main"
+            or not r.get("check_profile") or not profiles.REV.fullmatch(r.get("commit", ""))):
+        raise f.Problem("Foundry maintenance requires automatic checks on amtronics/Foundry main.")
+    if r.get("by_commit") and r["profile"] != "foundry":
+        raise f.Problem("Unexpected checkout layout.")
     if r["profile"] == "unconfigured" and not r.get("check_profile", {}).get("blockers"):
         raise f.Problem("Missing repository check configuration.")
+
+
+def checkout_root(p):
+    root = f.folder(p["id"])
+    r = p["repository"]
+    if r.get("by_commit"):
+        validate_config(r)
+        root = root / "checkouts" / r["commit"]
+        if root.resolve() != root:
+            raise f.Problem("Unexpected link in the pinned checkout path.")
+    return root
 
 
 def directory(p, worker=None):
@@ -65,7 +82,7 @@ def directory(p, worker=None):
     name = worker if worker is not None else r["branch"].removeprefix("codex/")
     if not NAME.fullmatch(name) or (worker is None and r["branch"] != "codex/" + name):
         raise f.Problem("Unexpected worktree branch.")
-    root = f.folder(p["id"])
+    root = checkout_root(p)
     path = root / (r["slug"].split("/")[1] + "-worktrees") / name
     if path.resolve() != path or (worker is None and str(path) != r["workdir"]):
         raise f.Problem("Worktree path changed or linked.")
@@ -75,7 +92,7 @@ def directory(p, worker=None):
 def primary(p):
     r = p["repository"]
     validate_config(r)
-    path = f.folder(p["id"]) / r["slug"].split("/")[1]
+    path = checkout_root(p) / r["slug"].split("/")[1]
     if path.resolve() != path or (path / ".git").is_symlink() or not (path / ".git").is_dir():
         raise f.Problem("Expected an unlinked local primary checkout.")
     if git(path, "remote", "get-url", "origin").decode().strip() != url(r):
@@ -233,7 +250,8 @@ def stage(p, worker, files):
 def owner(p, name):
     if not editable(name):
         return None
-    if name.startswith(("tests/", "test/", "__tests__/")) or re.search(r"(\.test|\.spec)\.[cm]?[jt]sx?$", name):
+    if (name.startswith(("tests/", "test/", "__tests__/")) or re.search(r"(\.test|\.spec)\.[cm]?[jt]sx?$", name)
+            or p["repository"].get("profile") == "foundry" and re.fullmatch(r"worker/test_[^/]+\.py", name)):
         return "tests"
     if p["repository"].get("split"):
         if name.startswith(("public/", "frontend/", "client/", "web/")):
@@ -301,7 +319,7 @@ def register(name, key, repo, mode, profile, brief, base="main", existing=None, 
             repo_checks.validate(p, files)
             project_tasks.initial_verification(p)
         return f.record(p, "idle", "Connected " + repo + " at " + r["commit"][:12])
-    if r["profile"] != "static" and "package.json" not in files:
+    if r["profile"] not in ("static","foundry") and "package.json" not in files:
         raise f.Problem("A Node package.json is required for this profile.")
     if hold:
         import crew

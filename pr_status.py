@@ -131,7 +131,7 @@ def _last_attempt(p, background):
         return 0
 
 
-def _poll(key, force, background):
+def _poll(key, force, background, transport=None):
     with f.locked():
         current = _checked(key)
         if not current:
@@ -147,7 +147,7 @@ def _poll(key, force, background):
     # Only a GET of this already-tracked PR. Never wait for GitHub under the queue lock.
     error = ""
     try:
-        remote = repo_handoff._github(p["repository"]["slug"], f"pulls/{ticket['number']}", timeout=TIMEOUT)
+        remote = (transport or repo_handoff._github)(p["repository"]["slug"], f"pulls/{ticket['number']}", timeout=TIMEOUT)
         new = _update(p, remote)
     except ERRORS:
         error = "Could not verify this PR on GitHub. Foundry will retry automatically."
@@ -166,7 +166,7 @@ def _poll(key, force, background):
                     draft=p["pull_request"]["draft"], url=ticket["url"], error=error)
 
 
-def sweep(only=None, *, force=False, limit=8, background=False):
+def sweep(only=None, *, force=False, limit=8, background=False, transport=None):
     """Poll the oldest due reviews first. Call outside f.locked(). No reservations are needed."""
     results, due = [], []
     try:
@@ -189,7 +189,7 @@ def sweep(only=None, *, force=False, limit=8, background=False):
         if not force and (limit <= 0 or time.monotonic() >= deadline):
             break
         try:
-            result = _poll(key, force, background)
+            result = _poll(key, force, background, transport)
             if result:
                 results.append(result)
                 limit -= 1

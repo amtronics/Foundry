@@ -1,12 +1,27 @@
 # Foundry
 
-Foundry runs a small software factory in a Codex workspace. Codex plans, writes and reviews the software in your active conversation. A Python CLI and a private dashboard keep the briefs, source, checks, change requests and release ZIPs together. There is no extra model API, orchestration provider, account or background worker to set up.
+Foundry coordinates development tasks with a private dashboard, a Python CLI and an isolated background worker. Each project has its own queue, progress, check results and history. The hosted service can import GitHub repositories and prepare draft pull requests. Local templates also support reviewed source ZIPs.
+
+## Updating Foundry
+
+The canonical source for the dashboard, app and worker is [amtronics/Foundry on main](https://github.com/amtronics/Foundry/tree/main). The [Foundry project](https://foundry.amintronics.uk/#project/foundry-dashboard) keeps its original dashboard task history.
+
+1. Open that project and select **New task**. Use **Maintain** or **Extend** for code changes. **Verify only** runs checks without publishing a PR.
+2. The worker checks GitHub main and creates an isolated worktree for each new change. Prior revisions and worktrees stay available for review. If the base moves while a proposal is under review, the worker stops publication so the work can be checked again on the new base.
+3. After checks and reviews pass, use **Review on GitHub** to inspect the draft. **Request changes** updates an open draft. A new task starts from main and does not assume that other drafts have merged.
+4. Merge only after review. Deployment is a separate owner action. Deploy from the selected merged commit and keep a rollback copy of the previous source. Never copy the running projects, queue, sessions, credentials, private source or host configuration into Git.
+
+The [worker guide](worker/README.md) describes the two execution environments, source layout and checks.
 
 ## Working with an existing GitHub repository
 
-Choose **Extend** for a feature or **Maintain** for a fix, test or refactoring task. **Create** still starts a template. The repository form prepares a command for Codex to inspect. Only an explicit registration in the cloud workspace can create worktrees. Use one project ID per independently reviewable branch. A brief can list several changes for one integrated review.
+On the hosted dashboard, select **New project → GitHub**, paste a link such as `https://github.com/owner/project`, then select **Add project**. Private repositories work when the worker’s connected GitHub account can read them. Use the ordinary repository link without credentials, a branch path or query parameters.
 
-Use **Review on GitHub** for the current diff. For a new task, describe the acceptance criteria and ask Codex to add a separate project on the current main branch. On a registered branch use **Request changes** to keep the existing edits and provide new instructions for the next pass.
+The worker pins the tip of the default branch, creates a dedicated worktree and selects checks automatically. Supported projects get an initial verification in their task queue. Repositories without a compatible offline runner open for source browsing and show what needs setup. You can close the dialog and follow progress or retry under **Projects**. Pasting the same link reopens the existing project and preserves its revision and history.
+
+Choose **Extend** for a feature or **Maintain** for a fix, test or refactoring task. To create a new app from a template, use **New project → Template**. For manual registration in a local workspace, use the CLI below.
+
+Use **Review on GitHub** for the current diff. Choose **New task** to start a fresh worktree, or **Request changes** to keep existing edits on the current draft. Other registered repositories stay pinned to their imported revision unless explicitly refreshed.
 
 ```sh
 python3 -B factory.py show example
@@ -17,7 +32,7 @@ python3 -B repository.py check example
 The last command runs a fresh isolated check without advancing the graph. For a new project the command looks like this.
 
 ```sh
-python3 -B repository.py add 'Example service' --id example --repo OWNER/REPO --mode extend --profile node --split --hold --brief 'Describe the feature, its limits and the evidence required.'
+python3 -B repository.py add 'Example service' --id example --repo OWNER/REPO --mode extend --hold --split --brief 'Describe the feature, its limits and the evidence required.'
 ```
 
 - The registrar accepts a GitHub slug and a simple base branch (default `main`). It clones a primary checkout inside the project, verifies a dedicated `codex/` worktree against the remote-tracking commit, and pins that commit. No credentials are saved by Foundry. Git must already have noninteractive HTTPS read access. A later change upstream never silently replaces local work. Use a fresh project to start from a newer base. Failed setups preserve their files for inspection.
@@ -186,7 +201,7 @@ To register an existing local product, put a copy in a new `projects/ID/app/` di
 
 ## Trust and scope
 
-Use a single trusted workspace. Keep the dashboard on loopback or behind the owner's authenticated Codex preview. Only the hosted HTTPS gateway provides the GitHub and password controls. The browser cannot run arbitrary shell commands or initiate AI usage. The legacy template runner runs tests with your operating-system permissions. A temporary copy does not isolate hostile code. Inspect unfamiliar code before verification and keep secrets out of projects, test output and logs. People with workspace write access can change metadata. The approval process is a workflow safeguard, not an access-control system.
+Use a single trusted workspace. Keep the local dashboard on loopback or behind the owner's authenticated preview. Only the hosted HTTPS gateway provides the GitHub and password controls. The browser cannot run arbitrary shell commands or initiate AI usage. The legacy template runner runs tests with your operating-system permissions. A temporary copy does not isolate hostile code. Inspect unfamiliar code before verification and keep secrets out of projects, test output and logs. People with workspace write access can change metadata. The approval process is a workflow safeguard, not an access-control system.
 
 The templates cover offline browser apps and standard-library Python tools. Hosted backends, deployment, production monitoring and usage billing are outside this version.
 

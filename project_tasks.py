@@ -202,11 +202,13 @@ def saved_diff(p, task_id):
     import repo_handoff
     row = next((t for t in p.get("task_history", []) if t["id"] == task_id), None)
     if (p["template"] != "repository" or not row or not row.get("verified_snapshot")
-            or not row.get("branch", "").startswith("codex/") or row["revision"] != p["repository"]["commit"]):
+            or not row.get("branch", "").startswith("codex/") or
+            (not p["repository"].get("by_commit") and row["revision"] != p["repository"]["commit"])):
         raise f.Problem("No reviewed worktree is available for this task.")
     worker = row["branch"].removeprefix("codex/")
-    repo = dict(p["repository"], branch=row["branch"], workdir=str(repository.directory(p, worker)))
+    repo = dict(p["repository"], branch=row["branch"], commit=row["revision"])
     prior = dict(p, repository=repo)
+    repo["workdir"] = str(repository.directory(prior, worker))
     files = repository.snapshot(prior)
     if f.digest(files) != row["verified_snapshot"]:
         raise f.Problem("The saved source has changed since review.")
@@ -218,6 +220,9 @@ def saved_diff(p, task_id):
 
 def next_request(p):
     """FIFO. An explicit operator pause of in-progress work is authoritative."""
+    if (p.get("repository", {}).get("by_commit") and
+            (p.get("pull_request") or {}).get("state") == "pending"):
+        return None
     run = p.get("run") or {}
     if (run.get("state") == "active" or (run.get("state") == "paused" and not held_registration(p))
             or not run and p["stage"] == "queued"):

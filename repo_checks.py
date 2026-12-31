@@ -67,7 +67,7 @@ integration().catch(() => { process.exitCode = 70; });
 def validate(p, files):
     """Do not turn package scripts, repository config or briefs into shell commands."""
     profile = p["repository"]["profile"]
-    if profile not in {"node", "voiceos", "static"}:
+    if profile not in {"node", "voiceos", "static", "foundry"}:
         raise f.Problem("Unsupported repository verification profile.")
     for name in files:
         parts = name.split("/")
@@ -76,6 +76,10 @@ def validate(p, files):
                 or "\\" in name or "\0" in name):
             raise f.Problem("Unsafe source path, dependency directory or local configuration in the snapshot.")
     repo = p["repository"]
+    if profile == "foundry" or repo.get("slug", "").casefold() == profiles.FOUNDRY_SLUG.casefold():
+        if (profile != "foundry" or repo.get("slug", "").casefold() != profiles.FOUNDRY_SLUG.casefold()
+                or repo.get("base") != "main" or not repo.get("check_profile")):
+            raise f.Problem("Expected a pinned Foundry main checkout with automatic checks.")
     hokm = repo.get("slug","").casefold() == profiles.HOKM_SLUG.casefold()
     if hokm and "check_profile" not in repo:
         raise f.Problem("Register Hokm with automatic checks.")
@@ -89,7 +93,7 @@ def validate(p, files):
             raise f.Problem(str(exc)) from None
         if profile != expected["profile"] or profiles.public_plan(expected) != repo["check_profile"]:
             raise f.Problem("Verification inputs changed. Review the generated profile on a fresh base.")
-    if profile == "static":
+    if profile in ("static", "foundry"):
         return False, {}
     try:
         pkg = json.loads(files["package.json"])
@@ -268,6 +272,10 @@ def static_result(files, output):
 
 def check(p, files):
     install, scripts = validate(p, files)
+    if p["repository"]["profile"] == "foundry":
+        from worker.foundry_checks import verify
+        from worker.service import box, PY, NODE
+        return verify(files, box, PY, NODE)
     if p["repository"].get("slug","").casefold() == profiles.HOKM_SLUG.casefold():
         from hokm_runner import verify
         return verify(files, p["repository"]["check_profile"])

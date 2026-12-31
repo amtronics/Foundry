@@ -71,12 +71,25 @@ class Private:
     def diff(self,*args): return rpc('diff',*args)
     def publish(self,*args): return rpc('publish',*args)
 
+def foundry_api(slug, path, payload=None, method=None, *, timeout=None):
+    if slug != check_profiles.FOUNDRY_SLUG:
+        raise f.Problem("This adapter only handles Foundry.")
+    try:
+        return rpc("foundry_api", path, payload, method)
+    except RuntimeError:
+        raise f.Problem("Could not confirm the Foundry GitHub operation.") from None
+
+
 def main():
     f.run_tests=offline
     repo_checks.check=repository_offline
     voice_worker.keep_alive()
     import project_imports
     if project_imports.tick(lambda slug: rpc('github_import',slug), post):
+        return True
+    import foundry_source
+    if foundry_source.reconcile(foundry_api):
+        post('Ready · Foundry draft verified')
         return True
     voice=voice_worker.has_work()
     templ=templates_worker.has_work()
@@ -96,7 +109,8 @@ def main():
     post('Running · '+('VoiceOS' if pick else 'project tasks'))
     try:
         if pick: return voice_worker.tick(ask,lambda:True,Private())
-        return templates_worker.tick(ask,lambda:True)
+        return templates_worker.tick(ask,lambda:True, refresh_foundry=lambda request_id:
+            foundry_source.refresh(request_id, foundry_api, lambda slug: rpc('github_import', slug)))
     except RuntimeError:
         message=rpc('status',False)
         post(message if message!='ready' else 'Paused · retrying a worker operation')

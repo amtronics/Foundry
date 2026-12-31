@@ -586,7 +586,10 @@ function taskForm(p,task={}) {
     const mode=form.elements.mode.value;
     const verify=mode==="verify";
     const purpose=mode==="extend"?"Add a feature or expand a workflow.":"Fix a problem or refine an existing feature.";
-    $("#task-help").textContent=verify?"Run the configured checks without changing files or opening a pull request.":
+    $("#task-help").textContent=p.repository?.by_commit?
+      (verify?"Check the Foundry source without opening a pull request.":
+        "Start from GitHub main in an isolated worktree. Verified changes go to a draft pull request."):
+      verify?"Run the configured checks without changing files or opening a pull request.":
       purpose+(p.repository?" Review the changes before merging.":" Review the changes before packaging.");
     brief.placeholder=mode==="extend"?"What should users be able to do? Describe how to check it.":
       verify?"Describe what to verify.":"What happens now, what should change and how can we check it?";
@@ -1255,6 +1258,9 @@ function details(p) {
   const ready = p.stage==="review", done = p.stage==="released", completed = p.stage==="completed";
   const repo = p.template==="repository";
   const github = repositoryReview(p);
+  const allowRevision=!protectedReview(p)&&!sourceOnly(p)&&(!p.repository?.by_commit ||
+    p.run && (p.pull_request?.state==="open"&&p.pull_request?.draft ||
+      p.pull_request?.state==="blocked" || p.run.state==="blocked"));
   const action = sourceOnly(p) ? `<a class="button" href="${gitUrl(p)}" target="_blank" rel="noopener noreferrer">${icon("repository",16)}View on GitHub</a>` :
     repo && (ready || protectedReview(p)) ? github.action || "" : ready ? `<button class="primary" data-approve>${icon("releases")}Approve &amp; package</button>` :
     done ? download(p,p.releases.at(-1)) : `<button class="primary" data-copy>${icon("copy")}Copy Codex prompt</button>`;
@@ -1266,7 +1272,7 @@ function details(p) {
   const review = ready||done||completed ? `<h3>Review note</h3><p>${h(p.review)}</p>` : "";
   const log = p.check ? `<details><summary>Test log · ${tests(p)}</summary><pre>${h(p.check.log)}</pre></details>` : "";
   show(`${projectIcon(p)}${h(p.name)}`, `<div class="meta">${stage(p)}<span class="type">${icon(p.template,16)}${types[p.template]}${repo?" · "+modeLabel(p):""}</span><span>${tests(p)}</span></div>
-    <div class="actions">${action}${diff}${preview}<a class="button" href="#orchestration/${p.id}">${icon("orchestration",16)}Orchestration</a>${protectedReview(p)||sourceOnly(p)?"":'<button class="button" data-revise>Request changes</button>'}</div>
+    <div class="actions">${action}${diff}${preview}<a class="button" href="#orchestration/${p.id}">${icon("orchestration",16)}Orchestration</a>${allowRevision?'<button class="button" data-revise>Request changes</button>':""}</div>
     ${p.error?`<p class="problem">${h(p.error)}</p>`:""}
     ${p.repository?repositoryDetails(p, github.hint):""}${handoff}<h3>Project brief</h3><p>${h(p.brief)}</p>
     ${p.feedback.length?'<h3>Change requests</h3>'+p.feedback.map(n=>`<p>${h(n)}</p>`).join(""):""}

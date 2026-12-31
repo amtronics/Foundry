@@ -308,6 +308,10 @@ def revise(key, note):
     p = load(key)
     require_checks(p)
     pr = p.get("pull_request") or {}
+    if p.get("repository", {}).get("by_commit") and not (
+            p.get("run") and (pr.get("state") == "open" and pr.get("draft") or
+                              pr.get("state") == "blocked" or p["run"]["state"] == "blocked")):
+        raise Problem("Use New task to start from GitHub main. Request changes only on an existing draft.")
     if p["template"] == "repository" and (
             p["stage"] == "completed" or pr.get("state") in ("closed", "merged", "diverged")
             or pr.get("state") == "open" and pr.get("draft") is not True):
